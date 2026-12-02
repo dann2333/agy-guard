@@ -19,6 +19,11 @@ an error event inside a 200 stream is retried by agy without limit (472 requests
 Other env (all optional)
   AGY_GUARD_DIR              default ~/.agy-guard
   AGY_GUARD_LOG              JSONL path, or "off"          (default $AGY_GUARD_DIR/flows.jsonl)
+  AGY_GUARD_LOG_REQUEST      what to keep of each request body (default hit)
+                               summary  never; only a short summary (size, message count, last message)
+                               hit      the full body only for calls whose response was a filter block
+                               full     always. Every call re-sends the whole conversation, system prompt
+                                        and tool list (~20 KB before any history), so this grows fast.
   AGY_GUARD_PROMPT_REASONS   promptFeedback.blockReason values treated as a block
   AGY_GUARD_FINISH_REASONS   candidates[].finishReason values treated as a block
   AGY_GUARD_MESSAGE          message of the replacement 400
@@ -42,6 +47,10 @@ if MODE not in ("block", "observe"):
 DIR = os.path.expanduser(os.environ.get("AGY_GUARD_DIR", "~/.agy-guard"))
 LOG = os.environ.get("AGY_GUARD_LOG") or os.path.join(DIR, "flows.jsonl")
 TRACE = os.environ.get("AGY_GUARD_TRACE") == "1"
+LOG_REQUEST = os.environ.get("AGY_GUARD_LOG_REQUEST", "hit")
+if LOG_REQUEST not in ("summary", "hit", "full"):
+    log.warning("agy_guard: unknown AGY_GUARD_LOG_REQUEST %r, using hit", LOG_REQUEST)
+    LOG_REQUEST = "hit"
 MESSAGE = os.environ.get("AGY_GUARD_MESSAGE", "blocked by content filter")
 
 
@@ -105,6 +114,27 @@ def error_body():
 
 def error_response():
     return http.Response.make(400, json.dumps(error_body()).encode(), {"Content-Type": "application/json"})
+
+
+def summarize_request(body, size):
+    """Small stand-in for the request body: the API is stateless, so the body is the whole conversation."""
+    out = {"bytes": size}
+    if not isinstance(body, dict):
+        return out
+    for k in ("model", "requestType", "requestId"):
+        if k in body:
+            out[k] = body[k]
+    inner = body.get("request") if isinstance(body.get("request"), dict) else body
+    contents = inner.get("contents")
+    if isinstance(contents, list):
+        out["contents"] = len(contents)
+        last = contents[-1] if contents else None
+        if isinstance(last, dict):
+            parts = [p for p in last.get("parts") or [] if isinstance(p, dict)]
+            text = "".join(p["text"] for p in parts if isinstance(p.get("text"), str))
+            out["last"] = {"role": last.get("role"), "parts": sorted({k for p in parts for k in p}),
+                           "text": text[:300]}
+    return out
 
 
 def write_log(rec):
@@ -197,14 +227,17 @@ class AgyGuard:
         req = flow.request
         if hit:
             log.warning("agy_guard: %s on %s -> %s", hit, req.path.split("?")[0], action)
+        raw = req.get_content(strict=False) or b""
         try:
-            body = json.loads(req.get_text(strict=False) or "null")
+            body = json.loads(raw or "null")
         except ValueError:
             body = None
+        keep = LOG_REQUEST == "full" or (LOG_REQUEST == "hit" and bool(hit))
         write_log({"t": time.time(), "host": req.pretty_host, "path": req.path,
                    "status": flow.response.status_code if flow.response else None,
                    "request_headers": {k: v for k, v in req.headers.items() if k.lower() not in DROP_HEADERS},
-                   "request": body, "response_events": events,
+                   "request_summary": summarize_request(body, len(raw)), "request": body if keep else None,
+                   "response_events": events,
                    "guard": {"mode": MODE, "matched": hit, "action": action}})
 
 

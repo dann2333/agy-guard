@@ -24,11 +24,12 @@ def sse(*events, sep=b"\r\n\r\n"):
     return b"".join(b"data: " + json.dumps(W(e)).encode() + sep for e in events)
 
 
-def make_flow(body, url=URL, gz=False):
+def make_flow(body, url=URL, gz=False, req_body=b"{}"):
     headers = {"Content-Type": "text/event-stream"}
     if gz:
         headers["Content-Encoding"] = "gzip"  # Response.make compresses the body itself
-    return tflow.tflow(req=http.Request.make("POST", url, b"{}"), resp=http.Response.make(200, body, headers))
+    return tflow.tflow(req=http.Request.make("POST", url, req_body),
+                       resp=http.Response.make(200, body, headers))
 
 
 def run_response(flow):
@@ -114,6 +115,52 @@ class ResponseHook(unittest.TestCase):
         flow = tflow.tflow(req=http.Request.make("POST", url, b"{}"),
                            resp=http.Response.make(200, body, {"Content-Type": "application/json"}))
         self.assertEqual(run_response(flow).status_code, 400)
+
+
+class LogRecords(unittest.TestCase):
+    """The API is stateless, so every request body carries the whole conversation: keep it only when useful."""
+    conv = {"model": "m", "requestType": "agent", "request": {
+        "systemInstruction": {"parts": [{"text": "S" * 5000}]},
+        "contents": [{"role": "user", "parts": [{"text": "first"}]},
+                     {"role": "model", "parts": [{"text": "ok"}]},
+                     {"role": "user", "parts": [{"text": "last question " + "x" * 400}]}]}}
+    ok = sse({"candidates": [{"finishReason": "STOP"}]})
+    blocked = sse({"candidates": [{"finishReason": "SAFETY"}]})
+
+    def record(self, body, level):
+        raw, saved, old = json.dumps(self.conv).encode(), [], (g.write_log, g.LOG_REQUEST)
+        g.write_log, g.LOG_REQUEST = saved.append, level
+        try:
+            run_response(make_flow(body, req_body=raw))
+        finally:
+            g.write_log, g.LOG_REQUEST = old
+        self.assertEqual(len(saved), 1)
+        return saved[0], len(raw)
+
+    def test_summary_content(self):
+        rec, size = self.record(self.ok, "hit")
+        s = rec["request_summary"]
+        self.assertEqual((s["bytes"], s["contents"], s["model"]), (size, 3, "m"))
+        self.assertEqual((s["last"]["role"], s["last"]["parts"]), ("user", ["text"]))
+        self.assertTrue(s["last"]["text"].startswith("last question") and len(s["last"]["text"]) == 300)
+
+    def test_default_keeps_body_only_for_hits(self):
+        self.assertIsNone(self.record(self.ok, "hit")[0]["request"])
+        self.assertEqual(self.record(self.blocked, "hit")[0]["request"], self.conv)
+
+    def test_full_and_summary_levels(self):
+        self.assertEqual(self.record(self.ok, "full")[0]["request"], self.conv)
+        self.assertIsNone(self.record(self.blocked, "summary")[0]["request"])
+
+    def test_summary_survives_odd_bodies(self):
+        for raw in (b"not json", b"[]", b'{"request": 1}', b'{"contents": [1]}', b'{"contents": []}'):
+            saved, old = [], g.write_log
+            g.write_log = saved.append
+            try:
+                run_response(make_flow(self.ok, req_body=raw))
+            finally:
+                g.write_log = old
+            self.assertEqual(saved[0]["request_summary"]["bytes"], len(raw), raw)
 
 
 class Launcher(unittest.TestCase):

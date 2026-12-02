@@ -138,6 +138,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 | `AGY_GUARD_DIR` | 守卫目录（CA、日志） | `~/.agy-guard` |
 | `AGY_GUARD_PORT` | 监听端口 | 随机空闲端口 |
 | `AGY_GUARD_LOG` | 流量日志路径，`off` 关闭 | `$AGY_GUARD_DIR/flows.jsonl` |
+| `AGY_GUARD_LOG_REQUEST` | 请求体记多少：`summary` 不记 / `hit` 只记命中拦截的 / `full` 全记 | `hit` |
 | `AGY_GUARD_MESSAGE` | 替换用的 400 里的错误文本 | `blocked by content filter` |
 | `AGY_GUARD_PROMPT_REASONS` | 判为拦截的 `promptFeedback.blockReason` | 见上 |
 | `AGY_GUARD_FINISH_REASONS` | 判为拦截的 `finishReason` | 见上 |
@@ -147,7 +148,10 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 
 `~/.agy-guard/` 下：
 
-- `flows.jsonl`（权限 600）：每次模型调用一行，含请求体、响应事件、`guard` 字段（`mode`、`matched`、`action` = `none` / `replaced` / `observed`）。Authorization、Cookie、x-goog-api-key 不记录。**请求体里有完整提示词和上下文，按敏感文件处理**；不需要时 `AGY_GUARD_LOG=off`。
+- `flows.jsonl`（权限 600）：每次模型调用一行，含 `request_summary`（请求字节数、消息条数、最后一条消息的前 300 字、model）、响应事件、`guard` 字段（`mode`、`matched`、`action` = `none` / `replaced` / `observed`）。Authorization、Cookie、x-goog-api-key 不记录。
+  - 模型接口是无状态的，每次请求都带完整对话、system prompt（约 10 KB）和工具声明（约 11 KB）。所以完整请求体默认只在命中拦截的那次保留（用来排查规则），其余只留摘要；`AGY_GUARD_LOG_REQUEST=full` 才每次都记，文件会按「调用次数 × 上下文长度」增长。
+  - 摘要里有最后一条消息的开头，命中时的完整请求体里有全部上下文，都按敏感文件处理；不需要时 `AGY_GUARD_LOG=off`。
+  - 没有轮转。
 - `guard.log`：mitmproxy 的日志，命中和错误都在这里。
 - `mitmproxy-ca.pem`：mitm CA 的私钥，保持目录权限 700，不要泄露。
 

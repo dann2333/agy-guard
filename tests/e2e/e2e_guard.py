@@ -69,6 +69,9 @@ raw = open(path).read() if recs else ""
 actions = collections.Counter(r["guard"]["action"] for r in recs)
 print("guard log:", len(recs), "records, actions", dict(actions))
 expect(bool(recs), "flows.jsonl written")
+expect(all((r["request"] is not None) == bool(r["guard"]["matched"]) for r in recs),
+       "full request body kept only for calls that hit")
+expect(all(r["request_summary"]["bytes"] > 0 for r in recs), "request summary present")
 expect("Bearer" not in raw and "fake-local-token" not in raw, "no credentials in flows.jsonl")
 if recs:
     expect(oct(os.stat(path).st_mode & 0o777) == "0o600", "flows.jsonl mode 600")
