@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""agy-guard - run agy (or any command) behind a local mitmproxy that applies agy_guard.py.
+
+  agy-guard -- agy                      interactive
+  agy-guard -- agy acp                  as an ACP agent command (stdout stays clean)
+  agy-guard --mode observe -- agy       only record (streamed through), never replace
+
+Your own network proxy: the guard reaches Google through AGY_GUARD_UPSTREAM, else the first set of
+HTTPS_PROXY / https_proxy / ALL_PROXY / all_proxy / HTTP_PROXY / http_proxy in the environment this is
+started in (--upstream overrides both). Only http:// and https:// proxies work; user:pass@ is allowed.
+The command itself is started with HTTPS_PROXY pointing at the guard.
+
+Only the model endpoints (cloudcode-pa.googleapis.com and its daily/autopush hosts) are decrypted;
+every other host is tunnelled untouched. The CA that signs the guard's certificates is trusted only by
+the command started here (via SSL_CERT_FILE); nothing is installed system-wide. Linux/macOS, Python 3.8+.
+Needs mitmproxy 10 or newer (pipx install mitmproxy).
+
+Files in the guard dir (default ~/.agy-guard, override with AGY_GUARD_DIR): flows.jsonl (raw request and
+response JSON of the model calls, no credentials, mode 600), guard.log (mitmproxy's log), and the
+CA with its private key - keep that directory private.
+"""
+import argparse
+import ctypes
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import unquote, urlsplit
+
+ALLOW = r"^(daily-|autopush-|preprod-daily-)?cloudcode-pa(\.sandbox)?\.googleapis\.com:443$"
+SYSTEM_BUNDLES = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"]
+UPSTREAM_VARS = ["AGY_GUARD_UPSTREAM", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+                 "HTTP_PROXY", "http_proxy"]
+
+
+def die(msg, code=2):
+    print(f"agy-guard: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def pick_upstream(env):
+    for name in UPSTREAM_VARS:
+        value = env.get(name, "").strip()
+        if value and value.lower() not in ("direct", "none"):
+            return name, value
+    return None, None
+
+
+def check_upstream(name, value):
+    if "://" not in value:
+        value = "http://" + value
+    scheme = urlsplit(value).scheme
+    if scheme not in ("http", "https"):
+        die(f"{name} is {scheme}://..., but only http:// and https:// upstream proxies are supported. Use the "
+            "HTTP port of your proxy tool, or put a converter (gost, privoxy) in front of a SOCKS proxy and "
+            "point AGY_GUARD_UPSTREAM at that.")
+    return value
+
+
+def split_upstream(url):
+    """-> (scheme://host:port, "user:pass" or None). mitmproxy takes the credentials as a separate option."""
+    u = urlsplit(url)
+    host = u.netloc.rsplit("@", 1)[-1]
+    auth = None
+    if u.username is not None:
+        auth = unquote(u.username) + ":" + unquote(u.password or "")
+    return f"{u.scheme}://{host}", auth
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_listen(port, proc, secs=25):
+    end = time.time() + secs
+    while time.time() < end:
+        if proc.poll() is not None:
+            return False
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            return True
+        except OSError:
+            time.sleep(0.2)
+    return False
+
+
+def die_with_log(proc_log, msg):
+    try:
+        with open(proc_log, "rb") as f:
+            tail = f.read()[-1500:].decode("utf-8", "replace")
+    except OSError:
+        tail = ""
+    die(f"{msg}\n{tail}", 1)
+
+
+def pdeathsig():
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        except Exception:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agy-guard", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mode", choices=["block", "observe"],
+                    default=os.environ.get("AGY_GUARD_MODE", "block"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("AGY_GUARD_PORT", "0")),
+                    help="listen port (default: a free one)")
+    ap.add_argument("--dir", default=os.environ.get("AGY_GUARD_DIR", os.path.expanduser("~/.agy-guard")))
+    ap.add_argument("--upstream", help="upstream proxy URL, e.g. http://127.0.0.1:7890")
+    ap.add_argument("command", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+    cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not cmd:
+        ap.error("no command given, e.g.: agy-guard -- agy")
+
+    src, upstream = ("--upstream", args.upstream) if args.upstream else pick_upstream(os.environ)
+    upstream_auth = None
+    if upstream:
+        upstream, upstream_auth = split_upstream(check_upstream(src, upstream))
+    mitmdump = shutil.which("mitmdump") or die("mitmdump not found; install mitmproxy (pipx install mitmproxy)")
+    base = os.environ.get("SSL_CERT_FILE")
+    if not (base and os.path.isfile(base)):
+        base = next((p for p in SYSTEM_BUNDLES if os.path.isfile(p)), None)
+    if not base:
+        die("no CA bundle found; set SSL_CERT_FILE to one, e.g. /etc/ssl/certs/ca-certificates.crt")
+
+    gdir = os.path.abspath(os.path.expanduser(args.dir))
+    os.makedirs(gdir, mode=0o700, exist_ok=True)
+    port = args.port or free_port()
+    addon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agy_guard.py")
+    proc_log = os.path.join(gdir, "guard.log")
+
+    mcmd = [mitmdump, "--listen-host", "127.0.0.1", "-p", str(port), "-s", addon,
+            "--set", f"confdir={gdir}", "--set", "connection_strategy=lazy", "--set", "upstream_cert=false",
+            "--allow-hosts", ALLOW, "--set", f"ssl_verify_upstream_trusted_ca={base}",
+            "--set", "termlog_verbosity=warn", "--set", "flow_detail=0"]
+    if upstream:
+        mcmd += ["--mode", f"upstream:{upstream}"]
+        if upstream_auth:
+            mcmd += ["--set", f"upstream_auth={upstream_auth}"]
+    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode)
+    with open(proc_log, "ab") as logf:
+        guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
+                                 preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
+    bundle = os.path.join(gdir, f"ca-bundle-{port}.pem")
+    try:
+        if not wait_listen(port, guard):
+            die_with_log(proc_log, "the guard did not start")
+        ca = os.path.join(gdir, "mitmproxy-ca-cert.pem")
+        for _ in range(50):
+            if os.path.isfile(ca):
+                break
+            time.sleep(0.1)
+        with open(base, "rb") as f1, open(ca, "rb") as f2:
+            data = f1.read() + b"\n" + f2.read()
+        with open(bundle + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(bundle + ".tmp", bundle)
+
+        url = f"http://127.0.0.1:{port}"
+        env = dict(os.environ)
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            env[k] = url
+        env.pop("AGY_GUARD_UPSTREAM", None)  # may carry the proxy login
+        env["SSL_CERT_FILE"] = bundle
+        no_proxy = [h for h in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if h]
+        for h in ("127.0.0.1", "localhost"):
+            if h not in no_proxy:
+                no_proxy.append(h)
+        env["NO_PROXY"] = env["no_proxy"] = ",".join(no_proxy)
+
+        up = f"{upstream}{' (with login)' if upstream_auth else ''} (from {src})" if upstream else "none (direct)"
+        print(f"agy-guard: {url} mode={args.mode} upstream={up} log={os.environ.get('AGY_GUARD_LOG') or os.path.join(gdir, 'flows.jsonl')}",
+              file=sys.stderr, flush=True)
+        try:
+            child = subprocess.Popen(cmd, env=env)
+        except OSError as e:
+            die(f"cannot run {cmd[0]}: {e}", 127)
+
+        def forward(sig, _frame):
+            try:
+                child.send_signal(sig)
+            except OSError:
+                pass
+
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, forward)
+        signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else forward)
+        rc = child.wait()
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        guard.terminate()
+        try:
+            guard.wait(5)
+        except subprocess.TimeoutExpired:
+            guard.kill()
+        for p in (bundle, bundle + ".tmp"):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

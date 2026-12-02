@@ -1,0 +1,211 @@
+"""agy_guard - mitmproxy addon for the Antigravity CLI (agy).
+
+Watches the model endpoints (:streamGenerateContent / :generateContent). When the answer is a
+content-filter block - the same responses agy itself turns into "blocked by content safety filters"
+and retries with injected "Error:" messages - the guard drops the upstream answer and returns an
+HTTP 400 to agy. agy does not retry a 400 and adds nothing to the conversation for it.
+The raw request / response JSON of these calls is recorded; credentials are never written.
+
+Modes (AGY_GUARD_MODE)
+  block    default. The whole answer is held until the upstream finishes, then judged. A block becomes
+           HTTP 400; nothing from the blocked answer (not even text that came before the block event)
+           reaches agy. Cost: no incremental output for these calls.
+  observe  The answer is streamed through untouched and only recorded. Use it to see what the real
+           server sends before turning blocking on.
+
+Why there is no streaming + replace mode: once the first bytes are sent the status is already 200, and
+an error event inside a 200 stream is retried by agy without limit (472 requests in 40 s in testing).
+
+Other env (all optional)
+  AGY_GUARD_DIR              default ~/.agy-guard
+  AGY_GUARD_LOG              JSONL path, or "off"          (default $AGY_GUARD_DIR/flows.jsonl)
+  AGY_GUARD_PROMPT_REASONS   promptFeedback.blockReason values treated as a block
+  AGY_GUARD_FINISH_REASONS   candidates[].finishReason values treated as a block
+  AGY_GUARD_MESSAGE          message of the replacement 400
+  AGY_GUARD_TRACE            1 = list every intercepted host/path in $AGY_GUARD_DIR/trace.log
+"""
+import json
+import logging
+import os
+import re
+import threading
+import time
+
+from mitmproxy import http
+
+log = logging.getLogger("agy_guard")
+
+MODE = os.environ.get("AGY_GUARD_MODE", "block")
+if MODE not in ("block", "observe"):
+    log.warning("agy_guard: unknown AGY_GUARD_MODE %r, using block", MODE)
+    MODE = "block"
+DIR = os.path.expanduser(os.environ.get("AGY_GUARD_DIR", "~/.agy-guard"))
+LOG = os.environ.get("AGY_GUARD_LOG") or os.path.join(DIR, "flows.jsonl")
+TRACE = os.environ.get("AGY_GUARD_TRACE") == "1"
+MESSAGE = os.environ.get("AGY_GUARD_MESSAGE", "blocked by content filter")
+
+
+def _reasons(name, default):
+    return {x.strip() for x in os.environ.get(name, default).split(",") if x.strip()}
+
+
+# Measured against agy 1.5.21: these are the values agy reports as "blocked by content safety filters".
+PROMPT_REASONS = _reasons("AGY_GUARD_PROMPT_REASONS", "SAFETY,OTHER,BLOCKLIST,PROHIBITED_CONTENT,IMAGE_SAFETY")
+FINISH_REASONS = _reasons("AGY_GUARD_FINISH_REASONS",
+                          "SAFETY,PROHIBITED_CONTENT,BLOCKLIST,SPII,RECITATION,IMAGE_SAFETY")
+
+WATCH = re.compile(r":(stream)?[gG]enerateContent(\?|$)")
+EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
+DROP_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-goog-api-key"}
+_lock = threading.Lock()
+
+
+def parse_event(raw):
+    """One SSE event -> parsed JSON, or None when it carries no data (comments, keep-alives)."""
+    lines = raw.decode("utf-8", "replace").splitlines()
+    data = [l[6:] if l[5:6] == " " else l[5:] for l in lines if l.startswith("data:")]
+    if not data:
+        return None
+    body = "\n".join(data)
+    try:
+        return json.loads(body)
+    except ValueError:
+        return {"_unparsed": body[:2000]}
+
+
+def parse_body(raw):
+    """A complete response body (SSE, one JSON object, or a JSON array) -> list of events."""
+    s = raw.lstrip()
+    if s[:1] in (b"{", b"["):
+        try:
+            obj = json.loads(s)
+            return obj if isinstance(obj, list) else [obj]
+        except ValueError:
+            pass
+    return [e for e in (parse_event(p) for p in EVENT_END.split(raw)) if e is not None]
+
+
+def check_event(ev):
+    """Why this event is a content-filter block, or None."""
+    if not isinstance(ev, dict):
+        return None
+    resp = ev.get("response") if isinstance(ev.get("response"), dict) else ev
+    fb = resp.get("promptFeedback")
+    if isinstance(fb, dict) and fb.get("blockReason") in PROMPT_REASONS:
+        return "promptFeedback.blockReason=" + fb["blockReason"]
+    for cand in resp.get("candidates") or []:
+        if isinstance(cand, dict) and cand.get("finishReason") in FINISH_REASONS:
+            return "finishReason=" + cand["finishReason"]
+    return None
+
+
+def error_body():
+    return {"error": {"code": 400, "message": MESSAGE, "status": "INVALID_ARGUMENT"}}
+
+
+def error_response():
+    return http.Response.make(400, json.dumps(error_body()).encode(), {"Content-Type": "application/json"})
+
+
+def write_log(rec):
+    if LOG == "off":
+        return
+    try:
+        os.makedirs(os.path.dirname(LOG) or ".", mode=0o700, exist_ok=True)
+        data = memoryview((json.dumps(rec, ensure_ascii=False) + "\n").encode())
+        with _lock:
+            fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                while data:
+                    data = data[os.write(fd, data):]
+            finally:
+                os.close(fd)
+    except OSError as e:
+        log.warning("agy_guard: cannot write %s: %s", LOG, e)
+
+
+class AgyGuard:
+    def running(self):
+        log.warning("agy_guard: mode=%s log=%s", MODE, LOG)
+
+    @staticmethod
+    def _watched(flow):
+        return flow.request.method == "POST" and WATCH.search(flow.request.path) is not None
+
+    def request(self, flow):
+        if TRACE:
+            try:
+                os.makedirs(DIR, mode=0o700, exist_ok=True)
+                with open(os.path.join(DIR, "trace.log"), "a") as f:
+                    f.write(f"{flow.request.pretty_host} {flow.request.path[:70]}\n")
+            except OSError:
+                pass
+
+    def responseheaders(self, flow):
+        if MODE != "observe" or not self._watched(flow):
+            return
+        resp = flow.response
+        if resp.headers.get("content-encoding") or "text/event-stream" not in resp.headers.get("content-type", ""):
+            return  # buffered; judged in response()
+        st = {"buf": b"", "events": [], "hit": None, "recorded": False}
+        flow.metadata["agy_guard"] = st
+
+        def stream(data):
+            # mitmproxy calls this once per upstream chunk, then once with b"" at the end.
+            st["buf"] += data
+            while True:
+                m = EVENT_END.search(st["buf"])
+                if m is None:
+                    break
+                raw, st["buf"] = st["buf"][:m.end()], st["buf"][m.end():]
+                ev = parse_event(raw)
+                if ev is not None:
+                    st["events"].append(ev)
+                    st["hit"] = st["hit"] or check_event(ev)
+            return data
+
+        resp.stream = stream
+
+    def _finish_stream(self, flow):
+        st = flow.metadata.get("agy_guard")
+        if st is None or st["recorded"]:
+            return False
+        st["recorded"] = True
+        self._record(flow, st["events"], st["hit"], "observed" if st["hit"] else "none")
+        return True
+
+    def response(self, flow):
+        if not self._watched(flow):
+            return
+        if self._finish_stream(flow) or flow.response.stream:
+            return
+        try:
+            events = parse_body(flow.response.get_content(strict=False) or b"")
+        except ValueError as e:
+            log.warning("agy_guard: cannot decode the model response (%s), passing it through", e)
+            return
+        hit = next((r for r in map(check_event, events) if r), None)
+        action = "none" if not hit else ("observed" if MODE == "observe" else "replaced")
+        self._record(flow, events, hit, action)
+        if action == "replaced":
+            flow.response = error_response()
+
+    def error(self, flow):  # client or server went away mid-stream
+        self._finish_stream(flow)
+
+    def _record(self, flow, events, hit, action):
+        req = flow.request
+        if hit:
+            log.warning("agy_guard: %s on %s -> %s", hit, req.path.split("?")[0], action)
+        try:
+            body = json.loads(req.get_text(strict=False) or "null")
+        except ValueError:
+            body = None
+        write_log({"t": time.time(), "host": req.pretty_host, "path": req.path,
+                   "status": flow.response.status_code if flow.response else None,
+                   "request_headers": {k: v for k, v in req.headers.items() if k.lower() not in DROP_HEADERS},
+                   "request": body, "response_events": events,
+                   "guard": {"mode": MODE, "matched": hit, "action": action}})
+
+
+addons = [AgyGuard()]

@@ -1,0 +1,200 @@
+# agy-guard
+
+给 agy（Antigravity CLI）套一层本地 mitmproxy。模型接口返回 content filter 拦截时，守卫丢掉上游响应，给 agy 一个 HTTP 400。agy 对 400 不重试，也不往对话里注入 `Error: ... blocked by content safety filters`，所以拦截不会污染 context。
+
+适用范围：agy 1.5.21，linux amd64，「Log in with Google」订阅登录路径。其他版本和平台没测。
+
+## 工作方式
+
+```
+agy ──HTTPS_PROXY──▶ agy-guard(mitmdump, 127.0.0.1:随机端口) ──你的代理(可选)──▶ Google
+```
+
+- 只解密 `cloudcode-pa.googleapis.com` 及其 `daily-` / `autopush-` / `preprod-daily-` 主机（模型接口）。登录、userinfo、遥测等其余主机原样隧道转发。
+- 对模型接口的 `:streamGenerateContent` / `:generateContent`：整段响应缓冲到上游结束，逐个事件按 agy 自己的规则判断。命中 filter 就把整个响应换成 400；没命中原样放行。
+- mitm CA 存在 `~/.agy-guard/`，只通过 `SSL_CERT_FILE` 交给被包裹的命令信任，不写进系统信任库。
+
+## 安装
+
+前置：Python 3.8+，agy 在 `PATH` 里。
+
+```sh
+git clone <本仓库地址> agy-guard && cd agy-guard
+./install.sh
+agy-guard --help
+```
+
+`install.sh` 做三件事：确保有 `mitmdump`（已有就用；没有则用 pipx，再没有就在 `~/.local/share/agy-guard/venv` 里装）；把 `agy-guard` 和 `agy_guard.py` 复制到 `~/.local/share/agy-guard/`；在 `~/.local/bin/` 建软链。`~/.local/bin` 不在 `PATH` 里时会提示。
+
+可选：`PREFIX=/usr/local ./install.sh` 换安装位置；`MITMPROXY_INSTALL=skip|pipx|venv` 指定 mitmproxy 的安装方式。已经装好 mitmproxy 10 以上（测试用 12.3.1）时不需要动。
+
+不想安装也可以直接在仓库里运行：`./agy-guard -- agy`（需要 `mitmdump` 在 `PATH` 里）。
+
+## 使用
+
+### 第 1 步：先观察，不拦截
+
+真实订阅端点的 filter 响应长什么样，我没有观察过，守卫的判断规则来自 agy 对公共 API 格式的处理。所以先用观察模式跑一段，只记录、流式透传，不改任何响应：
+
+```sh
+agy-guard --mode observe -- agy
+```
+
+照常使用 agy。遇到一次真实的 filter 之后（或者跑够一段时间），看日志：
+
+```sh
+# 守卫命中了哪些响应
+jq -c 'select(.guard.matched) | {t, path, matched: .guard.matched}' ~/.agy-guard/flows.jsonl
+
+# 某次拦截的原始响应事件
+jq -c 'select(.guard.matched) | .response_events' ~/.agy-guard/flows.jsonl | tail -1
+```
+
+没有 `jq` 的话，用 `python3 -c 'import json,sys; [print(json.dumps(r["response_events"])) for r in map(json.loads, open(sys.argv[1])) if r["guard"]["matched"]]' ~/.agy-guard/flows.jsonl`。
+
+如果 agy 已经显示了 `blocked by content safety filters`，但日志里 `guard.matched` 是 `null`，说明真实响应的形态和假设不一致。把那条记录的 `response_events` 发给我，改规则。
+
+### 第 2 步：开启拦截
+
+```sh
+agy-guard -- agy
+```
+
+默认就是 `block` 模式。命中时 agy 里会看到 `INVALID_ARGUMENT (code 400): blocked by content filter`，该轮结束，对话历史里没有注入消息。
+
+### 作为 ACP agent 使用
+
+把客户端里启动 agy 的命令从 `agy acp` 换成 `agy-guard -- agy acp`。守卫自己的提示信息走 stderr，stdout 只有 agy 的 ACP 输出。典型的客户端配置：
+
+```json
+{
+  "command": "agy-guard",
+  "args": ["--", "agy", "acp"],
+  "env": { "AGY_GUARD_UPSTREAM": "http://127.0.0.1:7890" }
+}
+```
+
+`agy` 不在 `PATH` 里就写绝对路径。每个 ACP 进程会起一个自己的 mitmdump，随进程退出一起结束。
+
+## 本地网络代理
+
+上游代理按这个顺序取第一个非空的：
+
+`--upstream` → `AGY_GUARD_UPSTREAM` → `HTTPS_PROXY` → `https_proxy` → `ALL_PROXY` → `all_proxy` → `HTTP_PROXY` → `http_proxy`
+
+所以你 shell 里已经 `export HTTPS_PROXY=...` 的话，什么都不用改。常见情况：
+
+```sh
+# 本机代理工具的 HTTP 端口
+export HTTPS_PROXY=http://127.0.0.1:7890
+agy-guard -- agy
+
+# 需要用户名密码
+export AGY_GUARD_UPSTREAM='http://user:pass@proxy.example.com:3128'
+agy-guard -- agy
+
+# 只有 SOCKS：用 gost 转成 HTTP，再指过去
+gost -L http://127.0.0.1:18080 -F socks5://127.0.0.1:1080 &
+AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
+
+# 直连：不设置任何代理变量
+```
+
+说明：
+
+- 只支持 `http://` 和 `https://` 的上游代理。mitmproxy 不支持 SOCKS 上游，设成 `socks5://` 时启动器会直接报错退出。
+- 用户名和密码里有特殊字符时用 URL 编码（`@` → `%40`，`:` → `%3A`）。
+- 被包裹的命令拿到的 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 都指向守卫，`NO_PROXY` 保留原值并追加 `127.0.0.1,localhost`，`AGY_GUARD_UPSTREAM` 不会传给它（可能带密码）。
+
+## 模式
+
+| 模式 | 参数 | 行为 |
+|---|---|---|
+| block（默认） | `--mode block` | 模型调用的响应缓冲到结束再判断。命中则返回 400，被拦响应里的所有文本（包括拦截事件之前的部分文本）都不会到达 agy。这类调用没有增量输出。 |
+| observe | `--mode observe` | 流式透传，只记录。 |
+
+没有「流式 + 替换」模式。响应头一旦发出，状态就是 200；在 200 的流里塞一个错误事件，agy 会无限重试（测试里 40 秒 472 次请求，每次都会真实打到上游）。mitmproxy 也没法在传输中途断开连接。
+
+## 判定规则
+
+按 agy 1.5.21 实测会报 `blocked by content safety filters` 的值：
+
+- `promptFeedback.blockReason`：`SAFETY`、`OTHER`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`IMAGE_SAFETY`
+- `candidates[].finishReason`：`SAFETY`、`PROHIBITED_CONTENT`、`BLOCKLIST`、`SPII`、`RECITATION`、`IMAGE_SAFETY`
+
+不处理（保持 agy 原有行为）：
+
+- `MAX_TOKENS`、`MALFORMED_FUNCTION_CALL`、finishReason=`OTHER`：agy 的另一条 "discarded" 重试路径，不是 filter。
+- `LANGUAGE`、`*_UNSPECIFIED`：agy 当作「没有输出」，会无限重试。出现这种情况守卫不管，请求会持续打向上游，需要手动终止 agy。
+
+用 `AGY_GUARD_PROMPT_REASONS` / `AGY_GUARD_FINISH_REASONS`（逗号分隔）覆盖这两个集合。
+
+## 环境变量
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `AGY_GUARD_UPSTREAM` | 上游代理 URL | 见上面的顺序 |
+| `AGY_GUARD_MODE` | `block` / `observe` | `block` |
+| `AGY_GUARD_DIR` | 守卫目录（CA、日志） | `~/.agy-guard` |
+| `AGY_GUARD_PORT` | 监听端口 | 随机空闲端口 |
+| `AGY_GUARD_LOG` | 流量日志路径，`off` 关闭 | `$AGY_GUARD_DIR/flows.jsonl` |
+| `AGY_GUARD_MESSAGE` | 替换用的 400 里的错误文本 | `blocked by content filter` |
+| `AGY_GUARD_PROMPT_REASONS` | 判为拦截的 `promptFeedback.blockReason` | 见上 |
+| `AGY_GUARD_FINISH_REASONS` | 判为拦截的 `finishReason` | 见上 |
+| `AGY_GUARD_TRACE` | `1` 时把被解密的 host/path 写进 `trace.log` | 关 |
+
+## 日志与隐私
+
+`~/.agy-guard/` 下：
+
+- `flows.jsonl`（权限 600）：每次模型调用一行，含请求体、响应事件、`guard` 字段（`mode`、`matched`、`action` = `none` / `replaced` / `observed`）。Authorization、Cookie、x-goog-api-key 不记录。**请求体里有完整提示词和上下文，按敏感文件处理**；不需要时 `AGY_GUARD_LOG=off`。
+- `guard.log`：mitmproxy 的日志，命中和错误都在这里。
+- `mitmproxy-ca.pem`：mitm CA 的私钥，保持目录权限 700，不要泄露。
+
+## 排查
+
+| 现象 | 处理 |
+|---|---|
+| `mitmdump not found` | 重新跑 `./install.sh`，或自己装 mitmproxy 10 以上 |
+| `the guard did not start` | 输出末尾带了 mitmproxy 的报错；完整的在 `~/.agy-guard/guard.log` |
+| 登录或请求报 x509 / certificate 错误 | agy 没用上守卫给的 `SSL_CERT_FILE`。确认命令是 `agy-guard -- agy ...`，而不是在别处单独启动的 agy |
+| agy 连不上网 | 先不用守卫，直接 `agy` 能否联网；再确认上游代理变量是 http/https，且守卫启动行里的 `upstream=` 是对的 |
+| 日志里没有记录 | 确认没设 `AGY_GUARD_LOG=off`；`AGY_GUARD_TRACE=1` 看有没有解密到 `cloudcode-pa` |
+| agy 无限重试、请求量暴涨 | 多半是上面说的「没有输出」路径。直接结束 agy 进程 |
+
+## 测试
+
+离线单元测试（不需要 agy 和网络）：
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+端到端测试：本地假 Google（TLS）+ 带认证的本地 CONNECT 代理 + 真实 agy，走完整链路。需要 agy、mitmdump、openssl，约 2–4 分钟：
+
+```sh
+AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block      # 默认模式，验证拦截
+AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block 1    # 上游响应带 gzip
+AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh observe    # 验证流式保留、不替换
+```
+
+结束时打印 `RESULT: PASS` 或失败项，失败时退出码为 1。文件都写在 `/tmp/agy-guard-e2e`（`E2E_WORK` 可改），使用独立的 HOME，不动你的 agy 配置。假上游只会收到测试脚本的请求，不连真实 Google。
+
+## 限制
+
+- 真实订阅端点的 filter 响应格式未观察过（见「使用」第 1 步）。
+- 假上游下验证过 agy 对 400 的反应；真实 Google 下未验证。
+- 被拦截的那一轮，用户自己的提示词仍在 agy 的会话历史里。如果触发拦截的就是这条提示词（promptFeedback 类），后续轮次可能再次被拦，需要回退到该轮之前。
+- 交互式 TUI（`agy-guard -- agy`）没在真实终端里测过，ACP 模式测过。
+- 只在 Linux 测过；macOS、Windows 未测。
+- 订阅账号经过自建 TLS 中间人，涉及 Antigravity Additional Terms §6 的条款，风险自负。
+
+## 文件
+
+```
+agy-guard          启动器（起 mitmdump、设置代理和 CA、运行命令、退出时清理）
+agy_guard.py       mitmproxy addon（判定、替换、日志）
+install.sh         安装脚本
+tests/test_guard.py   离线单元测试
+tests/e2e/         端到端测试（假 Google、假代理、ACP 客户端、运行脚本）
+```
