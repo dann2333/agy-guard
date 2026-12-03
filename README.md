@@ -117,15 +117,20 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 
 ## 判定规则
 
-按 agy 1.5.21 实测会报 `blocked by content safety filters` 的值：
+按 agy 1.5.21 实测（假上游逐个枚举值），agy 会报 `blocked by content safety filters`、注入 `Error:` 消息并重试 4 次的值：
 
-- `promptFeedback.blockReason`：`SAFETY`、`OTHER`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`IMAGE_SAFETY`
-- `candidates[].finishReason`：`SAFETY`、`PROHIBITED_CONTENT`、`BLOCKLIST`、`SPII`、`RECITATION`、`IMAGE_SAFETY`
+- `promptFeedback.blockReason`：`SAFETY`、`OTHER`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`IMAGE_SAFETY`、`MODEL_ARMOR`、`JAILBREAK`
+- `candidates[].finishReason`：`SAFETY`、`PROHIBITED_CONTENT`、`BLOCKLIST`、`SPII`、`RECITATION`、`IMAGE_SAFETY`、`IMAGE_PROHIBITED_CONTENT`、`IMAGE_RECITATION`
 
-不处理（保持 agy 原有行为）：
+守卫只处理这些。agy 对其余值的处理（守卫不碰，行为和没有守卫时一致）：
 
-- `MAX_TOKENS`、`MALFORMED_FUNCTION_CALL`、finishReason=`OTHER`：agy 的另一条 "discarded" 重试路径，不是 filter。
-- `LANGUAGE`、`*_UNSPECIFIED`：agy 当作「没有输出」，会无限重试。出现这种情况守卫不管，请求会持续打向上游，需要手动终止 agy。
+| 响应 | agy 的处理 |
+|---|---|
+| `finishReason` = `MALFORMED_FUNCTION_CALL`、`UNEXPECTED_TOOL_CALL` | "discarded because it contained an improperly formatted function call"，注入消息，重试 4 次 |
+| `finishReason` = `MAX_TOKENS` | "discarded because it exceeded the output token limit"，注入消息，重试 4 次 |
+| `finishReason` = `TOO_MANY_TOOL_CALLS` | "discarded due to a generation error"，不注入，重试 4 次 |
+| `finishReason` = `OTHER`、`IMAGE_OTHER`、`NO_IMAGE`、`MALFORMED_RESPONSE` | "discarded due to an unspecified provider stop reason"，不注入，重试 4 次 |
+| 没有输出：`LANGUAGE`、`STOP` 但无内容、`FINISH_REASON_UNSPECIFIED`、`BLOCKED_REASON_UNSPECIFIED`、未知的值（含 `MISSING_THOUGHT_SIGNATURE`） | 注入 "model output must contain either output text or tool calls"，**无限重试**（测试里 20 秒 330 多次请求）。出现时请求会持续打向上游，需要手动终止 agy |
 
 用 `AGY_GUARD_PROMPT_REASONS` / `AGY_GUARD_FINISH_REASONS`（逗号分隔）覆盖这两个集合。
 

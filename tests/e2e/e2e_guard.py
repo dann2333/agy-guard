@@ -15,8 +15,9 @@ MODE = os.environ.get("AGY_GUARD_MODE", "block")
 GDIR = os.environ["AGY_GUARD_DIR"]
 PORT = os.environ.get("PROXY_PORT", "3128")
 UPLOG = f"{WORK}/up.jsonl"
-FILTER = ["PF_SAFETY", "FR_PROHIBITED_CONTENT", "FR_SPII", "FRT_SAFETY", "MID_SAFETY"]
-OTHER = ["FR_MAX_TOKENS", "FR_OTHER"]  # agy's non-filter retry paths: the guard must leave them alone
+FILTER = ["PF_SAFETY", "PF_JAILBREAK", "PF_MODEL_ARMOR", "FR_PROHIBITED_CONTENT", "FR_SPII", "FR_IMAGE_RECITATION",
+          "FR_IMAGE_PROHIBITED_CONTENT", "FRT_SAFETY", "MID_SAFETY"]
+OTHER = ["FR_MAX_TOKENS", "FR_OTHER", "FR_UNEXPECTED_TOOL_CALL", "FR_TOO_MANY_TOOL_CALLS"]  # agy's non-filter retry paths: the guard must leave them alone
 bad = []
 
 

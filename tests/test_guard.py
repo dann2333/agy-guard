@@ -47,14 +47,17 @@ def load_launcher():
 
 class Detection(unittest.TestCase):
     def test_prompt_feedback_reasons(self):
-        for r in ("SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"):
+        for r in ("SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY", "MODEL_ARMOR", "JAILBREAK"):
             self.assertTrue(g.check_event(W({"promptFeedback": {"blockReason": r}})), r)
         self.assertIsNone(g.check_event(W({"promptFeedback": {"blockReason": "BLOCKED_REASON_UNSPECIFIED"}})))
 
     def test_finish_reasons(self):
-        for r in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"):
+        for r in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY",
+                  "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION"):
             self.assertTrue(g.check_event(W({"candidates": [{"finishReason": r}]})), r)
-        for r in ("STOP", "MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL", "LANGUAGE", "FINISH_REASON_UNSPECIFIED"):
+        for r in ("STOP", "MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL", "LANGUAGE", "FINISH_REASON_UNSPECIFIED",
+                  "IMAGE_OTHER", "NO_IMAGE", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "MALFORMED_RESPONSE",
+                  "MISSING_THOUGHT_SIGNATURE", "SOMETHING_NEW"):
             self.assertIsNone(g.check_event(W({"candidates": [{"finishReason": r}]})), r)
 
     def test_unwrapped_event_and_junk(self):
@@ -100,7 +103,7 @@ class ResponseHook(unittest.TestCase):
         self.assertEqual((resp.status_code, resp.content), (200, body))
 
     def test_agy_discard_paths_untouched(self):
-        for r in ("MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL", "LANGUAGE"):
+        for r in ("MAX_TOKENS", "OTHER", "MALFORMED_FUNCTION_CALL", "LANGUAGE", "UNEXPECTED_TOOL_CALL", "NO_IMAGE"):
             flow = make_flow(sse({"candidates": [{"finishReason": r}]}))
             self.assertEqual(run_response(flow).status_code, 200, r)
 

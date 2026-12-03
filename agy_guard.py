@@ -59,9 +59,9 @@ def _reasons(name, default):
 
 
 # Measured against agy 1.5.21: these are the values agy reports as "blocked by content safety filters".
-PROMPT_REASONS = _reasons("AGY_GUARD_PROMPT_REASONS", "SAFETY,OTHER,BLOCKLIST,PROHIBITED_CONTENT,IMAGE_SAFETY")
+PROMPT_REASONS = _reasons("AGY_GUARD_PROMPT_REASONS", "SAFETY,OTHER,BLOCKLIST,PROHIBITED_CONTENT,IMAGE_SAFETY,MODEL_ARMOR,JAILBREAK")
 FINISH_REASONS = _reasons("AGY_GUARD_FINISH_REASONS",
-                          "SAFETY,PROHIBITED_CONTENT,BLOCKLIST,SPII,RECITATION,IMAGE_SAFETY")
+                          "SAFETY,PROHIBITED_CONTENT,BLOCKLIST,SPII,RECITATION,IMAGE_SAFETY,IMAGE_PROHIBITED_CONTENT,IMAGE_RECITATION")
 
 WATCH = re.compile(r":(stream)?[gG]enerateContent(\?|$)")
 EVENT_END = re.compile(rb"\r\n\r\n|\n\n|\r\r")
