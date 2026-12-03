@@ -8,6 +8,7 @@ os.makedirs(WORK, exist_ok=True)
 LOG = os.environ.get("UP_LOG", os.path.join(WORK, "up.jsonl"))
 DELAY = float(os.environ.get("EV_DELAY", "0.5"))
 GZIP = os.environ.get("UP_GZIP") == "1"
+CHUNKED = os.environ.get("UP_CHUNKED") == "1"  # HTTP/1.1 chunked stream: a cut-off is then visible to the client
 USAGE = {"promptTokenCount": 10, "candidatesTokenCount": 3, "totalTokenCount": 13}
 
 
@@ -48,6 +49,7 @@ def tag_of(contents):
 
 
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1" if CHUNKED else "HTTP/1.0"
     def log_message(self, *a):
         pass
 
@@ -108,18 +110,24 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             if GZIP:
                 self.send_header("Content-Encoding", "gzip")
+            if CHUNKED:
+                self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             co = zlib.compressobj(wbits=31) if GZIP else None
             for i, ev in enumerate(events):
                 data = b"data: " + json.dumps({"response": ev, "traceId": "mock"}).encode() + b"\r\n\r\n"
                 if co:
                     data = co.compress(data) + co.flush(zlib.Z_SYNC_FLUSH)
-                self.wfile.write(data)
+                self.wfile.write((b"%x\r\n" % len(data) + data + b"\r\n") if CHUNKED else data)
                 self.wfile.flush()
                 if i < len(events) - 1:
                     time.sleep(DELAY)
             if co:
-                self.wfile.write(co.flush())
+                tail = co.flush()
+                self.wfile.write((b"%x\r\n" % len(tail) + tail + b"\r\n") if CHUNKED and tail else tail)
+                self.wfile.flush()
+            if CHUNKED:
+                self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             return
         self.send_obj(200, {})

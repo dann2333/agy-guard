@@ -113,7 +113,18 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 | block（默认） | `--mode block` | 模型调用的响应缓冲到结束再判断。命中则返回 400，被拦响应里的所有文本（包括拦截事件之前的部分文本）都不会到达 agy。这类调用没有增量输出。 |
 | observe | `--mode observe` | 流式透传，只记录。 |
 
-没有「流式 + 替换」模式。响应头一旦发出，状态就是 200；在 200 的流里塞一个错误事件，agy 会无限重试（测试里 40 秒 472 次请求，每次都会真实打到上游）。mitmproxy 也没法在传输中途断开连接。
+没有「流式 + 命中后掐断」模式。试过三种做法，在 agy 1.5.21 上结果一致（上游用 chunked 和不用都测了）：
+
+1. 命中后丢掉剩余内容，正常结束流；
+2. 命中后 `flow.kill()`（mitmproxy 在流式回调里不会真的掐断连接，效果和 1 相同）；
+3. 命中后在流里塞一个 `{"error": ...}` 事件。
+
+| 命中时的情况 | agy 的反应 |
+|---|---|
+| 前面已经流出过文字 | 把这段流当成一次正常完成：已流出的文字作为模型的回复存进历史，不重试，不报错。已流出的工具调用按理也会被执行（没测） |
+| 还没有任何输出（提示词被拦，或第一个事件就是拦截） | 收到空响应，注入 `model output must contain either output text or tool calls`，**无限重试**（25 秒 320–350 次请求） |
+
+状态码在响应头发出的时候就定了，只有把整段响应缓冲下来，才能在命中时返回 400（agy 唯一会当作「这一轮失败、不重试、不存历史」的信号）。所以默认是 block 模式。
 
 ## 判定规则
 
@@ -185,6 +196,7 @@ python3 -m unittest discover -s tests -v
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block      # 默认模式，验证拦截
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block 1    # 上游响应带 gzip
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh observe    # 验证流式保留、不替换
+UP_CHUNKED=1 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block   # 上游用 chunked 分帧（更接近真实服务端）
 ```
 
 结束时打印 `RESULT: PASS` 或失败项，失败时退出码为 1。文件都写在 `/tmp/agy-guard-e2e`（`E2E_WORK` 可改），使用独立的 HOME，不动你的 agy 配置。假上游只会收到测试脚本的请求，不连真实 Google。
