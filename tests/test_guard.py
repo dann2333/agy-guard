@@ -4,7 +4,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -192,6 +196,78 @@ class Launcher(unittest.TestCase):
     def test_socks_is_rejected(self):
         with self.assertRaises(SystemExit):
             self.m.check_upstream("HTTPS_PROXY", "socks5://127.0.0.1:1080")
+
+
+@unittest.skipUnless(shutil.which("mitmdump"), "mitmdump not installed")
+class GuardLogIsLive(unittest.TestCase):
+    """guard.log must be written while the guard runs, not when it exits (ACP agents run for hours)."""
+
+    def test_startup_line_visible_while_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, AGY_GUARD_DIR=d)
+            for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+                      "AGY_GUARD_UPSTREAM", "PYTHONUNBUFFERED"):
+                env.pop(k, None)
+            p = subprocess.Popen([os.path.join(ROOT, "agy-guard"), "--", "sleep", "60"], env=env,
+                                 stderr=subprocess.DEVNULL)
+            try:
+                path, seen = os.path.join(d, "guard.log"), ""
+                for _ in range(75):
+                    time.sleep(0.2)
+                    if os.path.exists(path):
+                        seen = open(path, errors="replace").read()
+                    if "agy_guard: mode=" in seen:
+                        break
+                self.assertIn("agy_guard: mode=", seen, "guard.log is empty while the guard is running")
+            finally:
+                p.terminate()
+                p.wait(15)
+
+
+def _alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(shutil.which("mitmdump") and shutil.which("pgrep") and sys.platform.startswith("linux"),
+                     "needs linux, pgrep and mitmdump")
+class LauncherSigkill(unittest.TestCase):
+    """A SIGKILLed launcher must not leave the guard or the wrapped command behind."""
+
+    def test_children_die_with_launcher(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, AGY_GUARD_DIR=d)
+            for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+                      "AGY_GUARD_UPSTREAM"):
+                env.pop(k, None)
+            p = subprocess.Popen([os.path.join(ROOT, "agy-guard"), "--", "sleep", "60"], env=env,
+                                 stderr=subprocess.DEVNULL)
+            kids = []
+            try:
+                for _ in range(75):
+                    time.sleep(0.2)
+                    out = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True, text=True).stdout
+                    kids = [int(x) for x in out.split()]
+                    if len(kids) >= 2:
+                        break
+                self.assertEqual(len(kids), 2, "expected mitmdump and the wrapped command")
+                p.kill()
+                p.wait(10)
+                for _ in range(50):
+                    if not any(_alive(k) for k in kids):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual([k for k in kids if _alive(k)], [], "children survived the launcher")
+            finally:
+                for k in kids:
+                    if _alive(k):
+                        os.kill(k, 9)
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
 
 
 if __name__ == "__main__":

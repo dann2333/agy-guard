@@ -38,7 +38,7 @@ for i in $(seq 1 50); do
 done
 
 echo "== mode=$mode upstream-gzip=$gz work=$E2E_WORK"
-AGY_GUARD_DIR=$E2E_WORK/guard_$label AGY_GUARD_MODE=$mode timeout 420 python3 -I -u "$here/e2e_guard.py"
+AGY_GUARD_DIR=$E2E_WORK/guard_$label AGY_GUARD_MODE=$mode timeout 420 env -u PYTHONUNBUFFERED python3 -I -u "$here/e2e_guard.py"
 rc=$?
 echo "== exit status $rc (logs: $E2E_WORK/guard_$label/guard.log)"
 exit $rc

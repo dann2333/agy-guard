@@ -146,7 +146,9 @@ def main():
         mcmd += ["--mode", f"upstream:{upstream}"]
         if upstream_auth:
             mcmd += ["--set", f"upstream_auth={upstream_auth}"]
-    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode)
+    # mitmdump's log handler does print() without flush; with stdout redirected to a file Python
+    # block-buffers (8 KB), so guard.log would only fill up on exit. Unbuffered => one line per event.
+    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode, PYTHONUNBUFFERED="1")
     with open(proc_log, "ab") as logf:
         guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                                  preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
@@ -181,7 +183,9 @@ def main():
         print(f"agy-guard: {url} mode={args.mode} upstream={up} log={os.environ.get('AGY_GUARD_LOG') or os.path.join(gdir, 'flows.jsonl')}",
               file=sys.stderr, flush=True)
         try:
-            child = subprocess.Popen(cmd, env=env)
+            # same as the guard: if this launcher is SIGKILLed the child must not outlive its proxy
+            child = subprocess.Popen(cmd, env=env,
+                                     preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
         except OSError as e:
             die(f"cannot run {cmd[0]}: {e}", 127)
 

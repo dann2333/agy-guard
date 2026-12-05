@@ -62,6 +62,11 @@ for name in ["OK"] + FILTER + OTHER:
         expect(len(mine) >= 2, f"{name}: passed through untouched (agy retries)")
     else:
         expect(len(mine) >= 2, f"{name}: not treated as a filter by the guard")
+# agy is still running here: the hit lines must already be in guard.log (not only after the guard exits)
+live = open(f"{GDIR}/guard.log", errors="replace").read() if os.path.exists(f"{GDIR}/guard.log") else ""
+if MODE == "block":
+    expect(live.count("-> replaced") == len(FILTER),
+           f"guard.log has {len(FILTER)} hit lines while agy is running (got {live.count('-> replaced')})")
 a.close()
 
 path = f"{GDIR}/flows.jsonl"

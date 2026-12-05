@@ -168,7 +168,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
   - 模型接口是无状态的，每次请求都带完整对话、system prompt（约 10 KB）和工具声明（约 11 KB）。所以完整请求体默认只在命中拦截的那次保留（用来排查规则），其余只留摘要；`AGY_GUARD_LOG_REQUEST=full` 才每次都记，文件会按「调用次数 × 上下文长度」增长。
   - 摘要里有最后一条消息的开头，命中时的完整请求体里有全部上下文，都按敏感文件处理；不需要时 `AGY_GUARD_LOG=off`。
   - 没有轮转。
-- `guard.log`：mitmproxy 的日志，命中和错误都在这里。
+- `guard.log`：mitmproxy 的日志，命中和错误都在这里，逐行即时写入，可以直接 `tail -f`。（mitmdump 的日志处理器只 `print` 不 flush，stdout 重定向到文件时 Python 会按 8 KB 块缓冲，所以启动器给 mitmdump 设了 `PYTHONUNBUFFERED=1`；0.1 版之前这个文件要等退出才有内容。）
 - `mitmproxy-ca.pem`：mitm CA 的私钥，保持目录权限 700，不要泄露。
 
 ## 排查
