@@ -10,6 +10,9 @@ DELAY = float(os.environ.get("EV_DELAY", "0.5"))
 GZIP = os.environ.get("UP_GZIP") == "1"
 CHUNKED = os.environ.get("UP_CHUNKED") == "1"  # HTTP/1.1 chunked stream: a cut-off is then visible to the client
 USAGE = {"promptTokenCount": 10, "candidatesTokenCount": 3, "totalTokenCount": 13}
+RULES = os.path.join(WORK, "rules.json")  # optional, re-read per request: {"prompt_tokens": N, "compact": "FR_SAFETY"}
+COMPACT = "You have been working on the task described above"  # agy's compaction request ends with this message
+LEAK_MARKERS = ("PART1", "TEXT_IN_BLOCKED_EVENT")  # text that only blocked answers contain
 
 
 def text_ev(t):
@@ -96,10 +99,22 @@ class H(BaseHTTPRequestHandler):
             req = body.get("request", body)
             agent = bool(req.get("tools"))
             tag = tag_of(req["contents"]) if agent else "aux"
-            events = events_for(tag) if agent else [text_ev("mock title")]
+            try:
+                rules = json.load(open(RULES))
+            except (OSError, ValueError):
+                rules = {}
+            # the reported prompt size is what makes agy decide to compact the history
+            pt = int(rules.get("prompt_tokens", 10))
+            USAGE.update(promptTokenCount=pt, totalTokenCount=pt + 3)
             texts = user_texts(req["contents"])
+            compact = agent and bool(texts) and texts[-1].lstrip().startswith(COMPACT)
+            events = events_for(tag) if agent else [text_ev("mock title")]
+            if compact:
+                tag = "compact"
+                events = events_for("SC_" + rules.get("compact", "OK"))
             with open(LOG, "a") as f:
                 f.write(json.dumps({"t": time.time(), "agent": agent, "tag": tag, "path": p,
+                                    "leaks": [m for m in LEAK_MARKERS if m in raw.decode("utf-8", "replace")],
                                     "extra_user": [t[:110] for t in texts if not t.startswith("<USER_REQUEST>")],
                                     "model_texts": [x.get("text", "")[:30] for c in req["contents"]
                                                     if c["role"] == "model" for x in c["parts"] if "text" in x]}) + "\n")

@@ -124,6 +124,76 @@ class ResponseHook(unittest.TestCase):
         self.assertEqual(run_response(flow).status_code, 400)
 
 
+class Compaction(unittest.TestCase):
+    """agy compacts the history with an extra model call. A 400 there would abort the turn and every later turn
+    would start with the same failing compaction, so a block on it is answered with an empty filter result."""
+    marker = "You have been working on the task described above but have not yet completed it. Write a continuation summary"
+    req = {"model": "m", "request": {"contents": [
+        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nhello\n</USER_REQUEST>"}]},
+        {"role": "model", "parts": [{"text": "hi"}]},
+        {"role": "user", "parts": [{"text": marker + " that will allow you to resume"}]}]}}
+    normal = {"model": "m", "request": {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}}
+    partial = {"candidates": [{"content": {"parts": [{"text": "partial summary"}]}}]}
+
+    def judge(self, body, request=None, url=URL, marker=None):
+        old = g.COMPACT_MARKER
+        if marker is not None:
+            g.COMPACT_MARKER = marker
+        try:
+            return run_response(make_flow(body, url=url, req_body=json.dumps(request or self.req).encode()))
+        finally:
+            g.COMPACT_MARKER = old
+
+    def test_block_on_compaction_is_an_empty_filter_result(self):
+        for blocked in ({"candidates": [{"finishReason": "SAFETY"}]}, {"promptFeedback": {"blockReason": "SAFETY"}}):
+            resp = self.judge(sse(self.partial, blocked))
+            self.assertEqual(resp.status_code, 200)
+            self.assertNotIn(b"partial summary", resp.content)
+            ev = g.parse_body(resp.content)
+            self.assertEqual(len(ev), 1)
+            self.assertEqual(ev[0]["response"]["candidates"], [{"finishReason": "SAFETY", "index": 0}])
+            self.assertTrue(g.check_event(ev[0]))  # agy sees it as a filter block, not as an empty answer
+
+    def test_text_inside_the_block_event_does_not_survive(self):
+        ev = {"candidates": [{"finishReason": "SAFETY", "content": {"parts": [{"text": "leaky"}]}}]}
+        self.assertNotIn(b"leaky", self.judge(sse(ev)).content)
+
+    def test_same_block_on_a_normal_request_is_still_a_400(self):
+        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), request=self.normal).status_code, 400)
+
+    def test_marker_can_be_switched_off(self):
+        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), marker="").status_code, 400)
+
+    def test_marker_must_be_the_last_user_message(self):
+        req = json.loads(json.dumps(self.req))
+        req["request"]["contents"].append({"role": "model", "parts": [{"text": "answer"}]})
+        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), request=req).status_code, 400)
+
+    def test_compaction_without_a_block_is_untouched(self):
+        body = sse({"candidates": [{"content": {"parts": [{"text": "summary"}]}, "finishReason": "STOP"}]})
+        resp = self.judge(body)
+        self.assertEqual((resp.status_code, resp.content), (200, body))
+
+    def test_non_stream_endpoint_gets_plain_json(self):
+        url = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
+        flow = tflow.tflow(req=http.Request.make("POST", url, json.dumps(self.req).encode()),
+                           resp=http.Response.make(200, json.dumps(W({"candidates": [{"finishReason": "SAFETY"}]})).encode(),
+                                                   {"Content-Type": "application/json"}))
+        resp = run_response(flow)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(resp.content)["response"]["candidates"][0]["finishReason"], "SAFETY")
+
+    def test_logged_as_scrubbed(self):
+        saved, old = [], g.write_log
+        g.write_log = saved.append
+        try:
+            self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}))
+        finally:
+            g.write_log = old
+        self.assertEqual(saved[0]["guard"]["action"], "scrubbed")
+        self.assertIsNotNone(saved[0]["request"])  # a hit keeps the full request like any other
+
+
 class LogRecords(unittest.TestCase):
     """The API is stateless, so every request body carries the whole conversation: keep it only when useful."""
     conv = {"model": "m", "requestType": "agent", "request": {

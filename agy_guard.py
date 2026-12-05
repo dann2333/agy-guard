@@ -16,6 +16,13 @@ Modes (AGY_GUARD_MODE)
 Why there is no streaming + replace mode: once the first bytes are sent the status is already 200, and
 an error event inside a 200 stream is retried by agy without limit (472 requests in 40 s in testing).
 
+Context compaction is the one exception to "block = 400". agy compacts the history with an extra model
+call (the whole history plus a last message asking for a continuation summary). A 400 there aborts the
+turn, and because the history is still too long every later turn starts with the same compaction and
+fails the same way, so the session is stuck. A filter block on that call is therefore answered with an
+empty filter result (finishReason SAFETY, no content): agy retries it a few times, then continues with
+a summary it builds locally. No text of the blocked answer reaches agy or its history.
+
 Other env (all optional)
   AGY_GUARD_DIR              default ~/.agy-guard
   AGY_GUARD_LOG              JSONL path, or "off"          (default $AGY_GUARD_DIR/flows.jsonl)
@@ -27,6 +34,8 @@ Other env (all optional)
   AGY_GUARD_PROMPT_REASONS   promptFeedback.blockReason values treated as a block
   AGY_GUARD_FINISH_REASONS   candidates[].finishReason values treated as a block
   AGY_GUARD_MESSAGE          message of the replacement 400
+  AGY_GUARD_COMPACT_MARKER   start of the last message of agy's compaction request (see above); set it to
+                             an empty string to answer compaction blocks with the 400 as well
   AGY_GUARD_TRACE            1 = list every intercepted host/path in $AGY_GUARD_DIR/trace.log
 """
 import json
@@ -52,6 +61,7 @@ if LOG_REQUEST not in ("summary", "hit", "full"):
     log.warning("agy_guard: unknown AGY_GUARD_LOG_REQUEST %r, using hit", LOG_REQUEST)
     LOG_REQUEST = "hit"
 MESSAGE = os.environ.get("AGY_GUARD_MESSAGE", "blocked by content filter")
+COMPACT_MARKER = os.environ.get("AGY_GUARD_COMPACT_MARKER", "You have been working on the task described above")
 
 
 def _reasons(name, default):
@@ -114,6 +124,29 @@ def error_body():
 
 def error_response():
     return http.Response.make(400, json.dumps(error_body()).encode(), {"Content-Type": "application/json"})
+
+
+def is_compaction(body):
+    """agy's context compaction: the last message is a user message that asks for a continuation summary."""
+    if not COMPACT_MARKER or not isinstance(body, dict):
+        return False
+    inner = body.get("request") if isinstance(body.get("request"), dict) else body
+    contents = inner.get("contents")
+    last = contents[-1] if isinstance(contents, list) and contents else None
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    return any(isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].lstrip().startswith(COMPACT_MARKER)
+               for p in last.get("parts") or [])
+
+
+def empty_block_response(events, stream):
+    """A filter result with no content at all, in the shape of the upstream answer."""
+    trace = next((e["traceId"] for e in events if isinstance(e, dict) and e.get("traceId")), "agy-guard")
+    ev = {"response": {"candidates": [{"finishReason": "SAFETY", "index": 0}]}, "traceId": trace}
+    if stream:
+        return http.Response.make(200, b"data: " + json.dumps(ev).encode() + b"\r\n\r\n",
+                                  {"Content-Type": "text/event-stream"})
+    return http.Response.make(200, json.dumps(ev).encode(), {"Content-Type": "application/json"})
 
 
 def summarize_request(body, size):
@@ -215,23 +248,31 @@ class AgyGuard:
             log.warning("agy_guard: cannot decode the model response (%s), passing it through", e)
             return
         hit = next((r for r in map(check_event, events) if r), None)
-        action = "none" if not hit else ("observed" if MODE == "observe" else "replaced")
+        compaction = bool(hit) and MODE == "block" and is_compaction(self._request_body(flow)[1])
+        action = "none" if not hit else ("observed" if MODE == "observe" else "scrubbed" if compaction else "replaced")
         self._record(flow, events, hit, action)
         if action == "replaced":
             flow.response = error_response()
+        elif action == "scrubbed":
+            flow.response = empty_block_response(events, "streamGenerateContent" in flow.request.path)
 
     def error(self, flow):  # client or server went away mid-stream
         self._finish_stream(flow)
 
+    @staticmethod
+    def _request_body(flow):
+        raw = flow.request.get_content(strict=False) or b""
+        try:
+            return raw, json.loads(raw or "null")
+        except ValueError:
+            return raw, None
+
     def _record(self, flow, events, hit, action):
         req = flow.request
         if hit:
-            log.warning("agy_guard: %s on %s -> %s", hit, req.path.split("?")[0], action)
-        raw = req.get_content(strict=False) or b""
-        try:
-            body = json.loads(raw or "null")
-        except ValueError:
-            body = None
+            log.warning("agy_guard: %s on %s -> %s%s", hit, req.path.split("?")[0], action,
+                        " (compaction request)" if action == "scrubbed" else "")
+        raw, body = self._request_body(flow)
         keep = LOG_REQUEST == "full" or (LOG_REQUEST == "hit" and bool(hit))
         write_log({"t": time.time(), "host": req.pretty_host, "path": req.path,
                    "status": flow.response.status_code if flow.response else None,

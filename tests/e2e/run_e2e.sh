@@ -13,7 +13,7 @@ for t in mitmdump openssl python3; do command -v $t >/dev/null || { echo "$t not
 
 mkdir -p "$E2E_WORK" && cd "$E2E_WORK" || exit 2
 label=$mode-gz$gz
-rm -rf up.jsonl proxy.log "guard_$label"; mkdir "guard_$label"
+rm -rf up.jsonl proxy.log rules.json "guard_$label" "guard_$label-compact"; mkdir "guard_$label"
 
 if [ ! -f fake_google.pem ]; then
   openssl req -x509 -newkey rsa:2048 -nodes -keyout fake_google.key -out fake_google.pem -days 3 -subj "/CN=fake-google" \
@@ -40,5 +40,10 @@ done
 echo "== mode=$mode upstream-gzip=$gz work=$E2E_WORK"
 AGY_GUARD_DIR=$E2E_WORK/guard_$label AGY_GUARD_MODE=$mode timeout 420 env -u PYTHONUNBUFFERED python3 -I -u "$here/e2e_guard.py"
 rc=$?
+if [ "$mode" = block ]; then
+  echo "== compaction"
+  mkdir -p "$E2E_WORK/guard_$label-compact"
+  AGY_GUARD_DIR=$E2E_WORK/guard_$label-compact timeout 300 env -u PYTHONUNBUFFERED python3 -I -u "$here/e2e_compact.py" || rc=1
+fi
 echo "== exit status $rc (logs: $E2E_WORK/guard_$label/guard.log)"
 exit $rc
