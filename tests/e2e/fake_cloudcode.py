@@ -1,6 +1,6 @@
 """Local stand-in for the Google endpoints agy uses on the 'Log in with Google' path.
 Plain HTTP on 127.0.0.1 only. The scenario is picked by an SC_<KIND>_<REASON> tag in the user prompt."""
-import json, os, re, time, zlib
+import hashlib, json, os, re, time, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 WORK = os.environ.get("E2E_WORK", "/tmp/agy-guard-e2e")
@@ -12,6 +12,7 @@ CHUNKED = os.environ.get("UP_CHUNKED") == "1"  # HTTP/1.1 chunked stream: a cut-
 USAGE = {"promptTokenCount": 10, "candidatesTokenCount": 3, "totalTokenCount": 13}
 RULES = os.path.join(WORK, "rules.json")  # optional, re-read per request: {"prompt_tokens": N, "compact": "FR_SAFETY"}
 COMPACT = "You have been working on the task described above"  # agy's compaction request ends with this message
+RETRY_SEEN = set()  # SC_RETRY succeeds only on an identical second request
 LEAK_MARKERS = ("PART1", "TEXT_IN_BLOCKED_EVENT")  # text that only blocked answers contain
 
 
@@ -109,11 +110,16 @@ class H(BaseHTTPRequestHandler):
             texts = user_texts(req["contents"])
             compact = agent and bool(texts) and texts[-1].lstrip().startswith(COMPACT)
             events = events_for(tag) if agent else [text_ev("mock title")]
+            digest = hashlib.sha256(raw).hexdigest()
+            if tag == "SC_RETRY" and digest not in RETRY_SEEN:
+                RETRY_SEEN.add(digest)
+                events = events_for("SC_MID_SAFETY")
             if compact:
                 tag = "compact"
                 events = events_for("SC_" + rules.get("compact", "OK"))
             with open(LOG, "a") as f:
                 f.write(json.dumps({"t": time.time(), "agent": agent, "tag": tag, "path": p,
+                                    "body_sha256": digest, "authorized": bool(self.headers.get("Authorization")),
                                     "leaks": [m for m in LEAK_MARKERS if m in raw.decode("utf-8", "replace")],
                                     "extra_user": [t[:110] for t in texts if not t.startswith("<USER_REQUEST>")],
                                     "model_texts": [x.get("text", "")[:30] for c in req["contents"]

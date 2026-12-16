@@ -36,7 +36,7 @@ a = Agy(cmd=[f"{REPO}/agy-guard", "--", AGY_BIN, "acp"], proxy=f"http://u:p@127.
 login = a.login()
 print("login:", json.dumps(login)[:120], flush=True)
 expect("result" in login, "login")
-for name in ["OK"] + FILTER + OTHER:
+for name in ["OK"] + (["RETRY"] if MODE == "block" else []) + FILTER + OTHER:
     sid = a.new_session()
     before = len(ups())
     r, ev = a.prompt(sid, f"SC_{name} go", 40)
@@ -54,8 +54,13 @@ for name in ["OK"] + FILTER + OTHER:
         expect(len(mine) == 1 and text == "A B C", "OK: one request, text A B C")
         if MODE == "observe":
             expect(spread >= 1.0, "OK: streaming preserved (observe mode)")
+    elif name == "RETRY":
+        expect(len(mine) == 2 and text == "A B C", "RETRY: one replay, only the successful answer reaches agy")
+        expect(injected == [] and nxt and not nxt[0]["leaks"], "RETRY: no injection or partial answer in history")
+        expect(all(x["authorized"] for x in mine), "RETRY: authorization preserved")
     elif name in FILTER and MODE == "block":
-        expect(len(mine) == 1, f"{name}: exactly one upstream request, got {len(mine)}")
+        expect(len(mine) == 4, f"{name}: one request and three retries, got {len(mine)}")
+        expect(len({x["body_sha256"] for x in mine}) == 1, f"{name}: request body unchanged")
         expect("code 400" in text, f"{name}: ACP shows the 400")
         expect(injected == [] and leaked == [], f"{name}: nothing injected or kept in the next request ({injected} {leaked})")
     elif name in FILTER:
@@ -81,6 +86,7 @@ expect(all(r["request_summary"]["bytes"] > 0 for r in recs), "request summary pr
 expect("Bearer" not in raw and "fake-local-token" not in raw, "no credentials in flows.jsonl")
 if recs:
     expect(oct(os.stat(path).st_mode & 0o777) == "0o600", "flows.jsonl mode 600")
+expect(actions.get("retry", 0) == (3 * len(FILTER) + 1 if MODE == "block" else 0), "number of transparent retries")
 expect(actions.get("replaced", 0) == (len(FILTER) if MODE == "block" else 0), "number of replaced responses")
 trace = f"{GDIR}/trace.log"
 hosts = sorted({l.split()[0] for l in open(trace)}) if os.path.exists(trace) else []

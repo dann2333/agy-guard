@@ -1,9 +1,5 @@
-"""End to end, block mode: a filter block on agy's compaction request must not abort the turn or wedge the session.
-
-agy compacts the history with an extra model call once the reported prompt size is large. Answered with a 400
-that call would end every turn, because the history stays too long and the next turn compacts again.
-The guard answers it with an empty filter result instead; agy retries, then goes on with a locally built summary.
-Run through run_e2e.sh (block mode). Exit status is 1 if any expectation fails."""
+"""Compaction uses the same three retries and final HTTP 400 as a normal request.
+Run through run_e2e.sh (block mode)."""
 import json
 import os
 import sys
@@ -45,30 +41,19 @@ for shape in SHAPES:
     rules(prompt_tokens=950000)  # the next answer reports a huge prompt: agy compacts before its next request
     a.prompt(sid, "SC_OK two", 40)
     rules(prompt_tokens=950000, compact=shape)
-    for turn in (3, 4):  # the second turn shows the session is not wedged
-        before = len(ups())
-        r, ev = a.prompt(sid, f"SC_OK turn{turn}", 60)
-        new = [x for x in ups()[before:] if x["agent"]]
-        compact = [x for x in new if x["tag"] == "compact"]
-        main = [x for x in new if x["tag"] != "compact"]
-        text = "".join(t for _, t in a.msgs(ev))
-        print(f"{shape:11} turn {turn}: compaction attempts={len(compact)} main requests={len(main)} "
-              f"stop={r.get('result', {}).get('stopReason')} text={text.strip()[:30]!r}", flush=True)
-        expect(len(compact) >= 2, f"{shape} turn {turn}: agy retried the compaction ({len(compact)})")
-        expect(len(compact) <= 10, f"{shape} turn {turn}: compaction retries are bounded ({len(compact)})")
-        expect(len(main) == 1, f"{shape} turn {turn}: the turn went on to its own request ({len(main)})")
-        expect("400" not in text and "blocked" not in text, f"{shape} turn {turn}: no error shown ({text.strip()[:60]!r})")
-        expect(not any(x["leaks"] for x in new), f"{shape} turn {turn}: nothing of the blocked answer was sent back")
-        expect(not any(x["extra_user"] and any("Error" in t or "blocked" in t for t in x["extra_user"]) for x in main),
-               f"{shape} turn {turn}: no error message injected into the history")
+    before = len(ups())
+    a.prompt(sid, "SC_OK turn3", 60)
+    new = [x for x in ups()[before:] if x["agent"]]
+    compact = [x for x in new if x["tag"] == "compact"]
+    print(f"{shape:11} compaction attempts={len(compact)} main requests={len(new) - len(compact)}", flush=True)
+    expect(len(compact) == 4, f"{shape}: one compaction request and three retries")
+    expect(len({x["body_sha256"] for x in compact}) == 1, f"{shape}: unchanged request body")
+    expect(len(new) == len(compact), f"{shape}: the 400 stops the turn")
+    expect(not any(x["leaks"] for x in new), f"{shape}: no blocked text sent back")
 a.close()
 
 recs = [json.loads(l) for l in open(f"{GDIR}/flows.jsonl")]
-scrubbed = [r for r in recs if r["guard"]["action"] == "scrubbed"]
-print("guard log:", len(recs), "records,", len(scrubbed), "scrubbed,", sum(r["guard"]["action"] == "replaced" for r in recs), "replaced")
-expect(len(scrubbed) >= 2 * len(SHAPES) * 2, "compaction blocks were scrubbed")
-expect(all(r["guard"]["action"] != "replaced" for r in recs), "no 400 was returned for these calls")
-glog = open(f"{GDIR}/guard.log", errors="replace").read()
-expect("-> scrubbed (compaction request)" in glog, "guard.log names the compaction case")
+actions = [r["guard"]["action"] for r in recs if r["guard"]["matched"]]
+expect(actions == (["retry"] * 3 + ["replaced"]) * len(SHAPES), "one final 400 for each compaction")
 print("RESULT:", "PASS" if not bad else f"FAIL ({len(bad)})")
 sys.exit(1 if bad else 0)

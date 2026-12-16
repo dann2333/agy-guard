@@ -3,6 +3,7 @@
 
   agy-guard -- agy                      interactive
   agy-guard -- agy acp                  as an ACP agent command (stdout stays clean)
+  agy-guard --retries 0 -- agy          return 400 on the first filter hit
   agy-guard --mode observe -- agy       only record (streamed through), never replace
 
 Your own network proxy: the guard reaches Google through AGY_GUARD_UPSTREAM, else the first set of
@@ -111,12 +112,16 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["block", "observe"],
                     default=os.environ.get("AGY_GUARD_MODE", "block"))
+    ap.add_argument("--retries", type=int, default=os.environ.get("AGY_GUARD_RETRIES", "3"),
+                    help="extra attempts on a content filter hit in block mode (default: 3, 0 disables)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("AGY_GUARD_PORT", "0")),
                     help="listen port (default: a free one)")
     ap.add_argument("--dir", default=os.environ.get("AGY_GUARD_DIR", os.path.expanduser("~/.agy-guard")))
     ap.add_argument("--upstream", help="upstream proxy URL, e.g. http://127.0.0.1:7890")
     ap.add_argument("command", nargs=argparse.REMAINDER)
     args = ap.parse_args()
+    if args.retries < 0:
+        ap.error("--retries must be non-negative")
     cmd = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not cmd:
         ap.error("no command given, e.g.: agy-guard -- agy")
@@ -148,7 +153,8 @@ def main():
             mcmd += ["--set", f"upstream_auth={upstream_auth}"]
     # mitmdump's log handler does print() without flush; with stdout redirected to a file Python
     # block-buffers (8 KB), so guard.log would only fill up on exit. Unbuffered => one line per event.
-    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode, PYTHONUNBUFFERED="1")
+    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode,
+                AGY_GUARD_RETRIES=str(args.retries), PYTHONUNBUFFERED="1")
     with open(proc_log, "ab") as logf:
         guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                                  preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)

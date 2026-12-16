@@ -1,5 +1,6 @@
 """Offline tests: detection rules, SSE parsing, the response hook on mitmproxy test flows, launcher helpers.
 Run from the repo root:  python3 -m unittest discover -s tests -v   (needs mitmproxy importable)"""
+import asyncio
 import importlib.machinery
 import importlib.util
 import json
@@ -10,14 +11,17 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["AGY_GUARD_LOG"] = "off"
 os.environ.pop("AGY_GUARD_MODE", None)
+os.environ.pop("AGY_GUARD_RETRIES", None)
 sys.path.insert(0, ROOT)
 
 import agy_guard as g  # noqa: E402
 from mitmproxy import http  # noqa: E402
+from mitmproxy.options import Options  # noqa: E402
 from mitmproxy.test import tflow  # noqa: E402
 
 W = lambda r: {"response": r}  # noqa: E731  (the wrapper the subscription endpoint puts around each event)
@@ -37,7 +41,8 @@ def make_flow(body, url=URL, gz=False, req_body=b"{}"):
 
 
 def run_response(flow):
-    g.AgyGuard().response(flow)
+    with patch.object(g, "RETRIES", 0):
+        asyncio.run(g.AgyGuard().response(flow))
     return flow.response
 
 
@@ -124,74 +129,99 @@ class ResponseHook(unittest.TestCase):
         self.assertEqual(run_response(flow).status_code, 400)
 
 
-class Compaction(unittest.TestCase):
-    """agy compacts the history with an extra model call. A 400 there would abort the turn and every later turn
-    would start with the same failing compaction, so a block on it is answered with an empty filter result."""
-    marker = "You have been working on the task described above but have not yet completed it. Write a continuation summary"
-    req = {"model": "m", "request": {"contents": [
-        {"role": "user", "parts": [{"text": "<USER_REQUEST>\nhello\n</USER_REQUEST>"}]},
-        {"role": "model", "parts": [{"text": "hi"}]},
-        {"role": "user", "parts": [{"text": marker + " that will allow you to resume"}]}]}}
-    normal = {"model": "m", "request": {"contents": [{"role": "user", "parts": [{"text": "hello"}]}]}}
-    partial = {"candidates": [{"content": {"parts": [{"text": "partial summary"}]}}]}
+class Retries(unittest.IsolatedAsyncioTestCase):
+    hit = sse({"candidates": [{"content": {"parts": [{"text": "partial"}]}}]},
+              {"candidates": [{"finishReason": "SAFETY"}]})
+    prompt_hit = sse({"promptFeedback": {"blockReason": "SAFETY"}})
+    ok = sse({"candidates": [{"content": {"parts": [{"text": "final"}]}, "finishReason": "STOP"}]})
 
-    def judge(self, body, request=None, url=URL, marker=None):
-        old = g.COMPACT_MARKER
-        if marker is not None:
-            g.COMPACT_MARKER = marker
-        try:
-            return run_response(make_flow(body, url=url, req_body=json.dumps(request or self.req).encode()))
-        finally:
-            g.COMPACT_MARKER = old
+    async def test_success_after_two_flags_returns_only_the_final_response(self):
+        flow = make_flow(self.hit)
+        final = make_flow(self.ok, gz=True).response
+        saved = []
+        with patch.object(g, "replay", side_effect=[make_flow(self.prompt_hit).response, final]) as replay, \
+                patch.object(g, "write_log", saved.append):
+            await g.AgyGuard().response(flow)
+        self.assertEqual(replay.await_count, 2)
+        self.assertIs(flow.response, final)
+        self.assertEqual(flow.response.content, self.ok)
+        self.assertEqual([(r["guard"]["action"], r["guard"]["attempt"]) for r in saved],
+                         [("retry", 1), ("retry", 2), ("none", 3)])
 
-    def test_block_on_compaction_is_an_empty_filter_result(self):
-        for blocked in ({"candidates": [{"finishReason": "SAFETY"}]}, {"promptFeedback": {"blockReason": "SAFETY"}}):
-            resp = self.judge(sse(self.partial, blocked))
-            self.assertEqual(resp.status_code, 200)
-            self.assertNotIn(b"partial summary", resp.content)
-            ev = g.parse_body(resp.content)
-            self.assertEqual(len(ev), 1)
-            self.assertEqual(ev[0]["response"]["candidates"], [{"finishReason": "SAFETY", "index": 0}])
-            self.assertTrue(g.check_event(ev[0]))  # agy sees it as a filter block, not as an empty answer
+    async def test_default_exhaustion_is_identical_for_compaction(self):
+        compact = {"request": {"contents": [{"role": "user", "parts": [
+            {"text": "You have been working on the task described above. Write a summary."}]}]}}
+        for body in ({}, compact):
+            flow = make_flow(self.prompt_hit, req_body=json.dumps(body).encode())
+            saved = []
+            with patch.object(g, "replay", return_value=make_flow(self.hit).response) as replay, \
+                    patch.object(g, "write_log", saved.append):
+                await g.AgyGuard().response(flow)
+            self.assertEqual(replay.await_count, 3)
+            self.assertEqual([r["guard"]["action"] for r in saved], ["retry"] * 3 + ["replaced"])
+            self.assertEqual(flow.response.status_code, 400)
+            self.assertNotIn(b"partial", flow.response.content)
 
-    def test_text_inside_the_block_event_does_not_survive(self):
-        ev = {"candidates": [{"finishReason": "SAFETY", "content": {"parts": [{"text": "leaky"}]}}]}
-        self.assertNotIn(b"leaky", self.judge(sse(ev)).content)
+    async def test_last_retry_can_succeed_on_json_endpoint(self):
+        url = "https://cloudcode-pa.googleapis.com/v1internal:generateContent"
+        hit = json.dumps(W({"promptFeedback": {"blockReason": "OTHER"}})).encode()
+        flow = make_flow(hit, url=url)
+        final = http.Response.make(200, b'{"candidates":[{"finishReason":"STOP"}]}')
+        with patch.object(g, "RETRIES", 1), patch.object(g, "replay", return_value=final) as replay:
+            await g.AgyGuard().response(flow)
+        replay.assert_awaited_once()
+        self.assertIs(flow.response, final)
 
-    def test_same_block_on_a_normal_request_is_still_a_400(self):
-        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), request=self.normal).status_code, 400)
+    async def test_observe_never_retries_or_replaces(self):
+        flow = make_flow(self.hit, gz=True)
+        with patch.object(g, "MODE", "observe"), patch.object(g, "replay") as replay:
+            await g.AgyGuard().response(flow)
+        replay.assert_not_awaited()
+        self.assertEqual(flow.response.content, self.hit)
 
-    def test_marker_can_be_switched_off(self):
-        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), marker="").status_code, 400)
+    async def test_replayed_flows_do_not_start_another_loop(self):
+        flow = make_flow(self.hit)
+        flow.is_replay = "request"
+        with patch.object(g, "replay") as replay:
+            await g.AgyGuard().response(flow)
+        replay.assert_not_awaited()
+        self.assertEqual(flow.response.content, self.hit)
 
-    def test_marker_must_be_the_last_user_message(self):
-        req = json.loads(json.dumps(self.req))
-        req["request"]["contents"].append({"role": "model", "parts": [{"text": "answer"}]})
-        self.assertEqual(self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}), request=req).status_code, 400)
+    async def test_replay_copies_the_request_and_frames_a_close_delimited_response(self):
+        flow = make_flow(self.hit, req_body=b'{"requestId":"same"}')
+        flow.request.headers["Authorization"] = "Bearer test"
+        final = make_flow(self.ok).response
+        del final.headers["content-length"]
 
-    def test_compaction_without_a_block_is_untouched(self):
-        body = sse({"candidates": [{"content": {"parts": [{"text": "summary"}]}, "finishReason": "STOP"}]})
-        resp = self.judge(body)
-        self.assertEqual((resp.status_code, resp.content), (200, body))
+        async def respond(handler):
+            self.assertIsNot(handler.flow.request, flow.request)
+            self.assertEqual(handler.flow.request.get_state(), flow.request.get_state())
+            self.assertEqual(handler.flow.is_replay, "request")
+            self.assertIsNone(handler.flow.response)
+            handler.flow.response = final
 
-    def test_non_stream_endpoint_gets_plain_json(self):
-        url = "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent"
-        flow = tflow.tflow(req=http.Request.make("POST", url, json.dumps(self.req).encode()),
-                           resp=http.Response.make(200, json.dumps(W({"candidates": [{"finishReason": "SAFETY"}]})).encode(),
-                                                   {"Content-Type": "application/json"}))
-        resp = run_response(flow)
-        self.assertEqual(resp.status_code, 200)
-        self.assertEqual(json.loads(resp.content)["response"]["candidates"][0]["finishReason"], "SAFETY")
+        with patch.object(g.ctx, "options", Options(), create=True), \
+                patch.object(g.ReplayHandler, "replay", respond):
+            await g.AgyGuard().response(flow)
+        self.assertIsNone(flow.is_replay)
+        self.assertIs(flow.response, final)
+        self.assertEqual(int(final.headers["content-length"]), len(self.ok))
 
-    def test_logged_as_scrubbed(self):
-        saved, old = [], g.write_log
-        g.write_log = saved.append
-        try:
-            self.judge(sse({"candidates": [{"finishReason": "SAFETY"}]}))
-        finally:
-            g.write_log = old
-        self.assertEqual(saved[0]["guard"]["action"], "scrubbed")
-        self.assertIsNotNone(saved[0]["request"])  # a hit keeps the full request like any other
+    async def test_transport_error_does_not_expose_blocked_text(self):
+        flow = make_flow(self.hit)
+        with patch.object(g, "replay", side_effect=OSError("disconnected")) as replay:
+            await g.AgyGuard().response(flow)
+        replay.assert_awaited_once()
+        self.assertEqual(flow.response.status_code, 400)
+        self.assertNotIn(b"partial", flow.response.content)
+
+    async def test_non_filter_error_ends_retries(self):
+        flow = make_flow(self.hit)
+        limited = http.Response.make(429, b"rate limited")
+        with patch.object(g, "replay", return_value=limited) as replay:
+            await g.AgyGuard().response(flow)
+        replay.assert_awaited_once()
+        self.assertIs(flow.response, limited)
 
 
 class LogRecords(unittest.TestCase):
@@ -285,7 +315,8 @@ class GuardLogIsLive(unittest.TestCase):
                 for _ in range(75):
                     time.sleep(0.2)
                     if os.path.exists(path):
-                        seen = open(path, errors="replace").read()
+                        with open(path, errors="replace") as f:
+                            seen = f.read()
                     if "agy_guard: mode=" in seen:
                         break
                 self.assertIn("agy_guard: mode=", seen, "guard.log is empty while the guard is running")

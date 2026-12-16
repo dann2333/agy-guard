@@ -1,27 +1,10 @@
 """agy_guard - mitmproxy addon for the Antigravity CLI (agy).
 
-Watches the model endpoints (:streamGenerateContent / :generateContent). When the answer is a
-content-filter block - the same responses agy itself turns into "blocked by content safety filters"
-and retries with injected "Error:" messages - the guard drops the upstream answer and returns an
-HTTP 400 to agy. agy does not retry a 400 and adds nothing to the conversation for it.
-The raw request / response JSON of these calls is recorded; credentials are never written.
-
-Modes (AGY_GUARD_MODE)
-  block    default. The whole answer is held until the upstream finishes, then judged. A block becomes
-           HTTP 400; nothing from the blocked answer (not even text that came before the block event)
-           reaches agy. Cost: no incremental output for these calls.
-  observe  The answer is streamed through untouched and only recorded. Use it to see what the real
-           server sends before turning blocking on.
-
-Why there is no streaming + replace mode: once the first bytes are sent the status is already 200, and
-an error event inside a 200 stream is retried by agy without limit (472 requests in 40 s in testing).
-
-Context compaction is the one exception to "block = 400". agy compacts the history with an extra model
-call (the whole history plus a last message asking for a continuation summary). A 400 there aborts the
-turn, and because the history is still too long every later turn starts with the same compaction and
-fails the same way, so the session is stuck. A filter block on that call is therefore answered with an
-empty filter result (finishReason SAFETY, no content): agy retries it a few times, then continues with
-a summary it builds locally. No text of the blocked answer reaches agy or its history.
+Watches :streamGenerateContent and :generateContent. AGY_GUARD_MODE:
+  block    Buffer each answer. On a content filter hit, replay the original request up to
+           AGY_GUARD_RETRIES times (default 3, 0 disables). Only an unflagged response or
+           a final HTTP 400 reaches agy. No partial text from a blocked answer gets through.
+  observe  Stream the response through untouched and only record it.
 
 Other env (all optional)
   AGY_GUARD_DIR              default ~/.agy-guard
@@ -34,10 +17,9 @@ Other env (all optional)
   AGY_GUARD_PROMPT_REASONS   promptFeedback.blockReason values treated as a block
   AGY_GUARD_FINISH_REASONS   candidates[].finishReason values treated as a block
   AGY_GUARD_MESSAGE          message of the replacement 400
-  AGY_GUARD_COMPACT_MARKER   start of the last message of agy's compaction request (see above); set it to
-                             an empty string to answer compaction blocks with the 400 as well
   AGY_GUARD_TRACE            1 = list every intercepted host/path in $AGY_GUARD_DIR/trace.log
 """
+import asyncio
 import json
 import logging
 import os
@@ -45,7 +27,8 @@ import re
 import threading
 import time
 
-from mitmproxy import http
+from mitmproxy import ctx, http
+from mitmproxy.addons.clientplayback import ReplayHandler
 
 log = logging.getLogger("agy_guard")
 
@@ -61,7 +44,7 @@ if LOG_REQUEST not in ("summary", "hit", "full"):
     log.warning("agy_guard: unknown AGY_GUARD_LOG_REQUEST %r, using hit", LOG_REQUEST)
     LOG_REQUEST = "hit"
 MESSAGE = os.environ.get("AGY_GUARD_MESSAGE", "blocked by content filter")
-COMPACT_MARKER = os.environ.get("AGY_GUARD_COMPACT_MARKER", "You have been working on the task described above")
+RETRIES = max(0, int(os.environ.get("AGY_GUARD_RETRIES", "3")))
 
 
 def _reasons(name, default):
@@ -126,27 +109,25 @@ def error_response():
     return http.Response.make(400, json.dumps(error_body()).encode(), {"Content-Type": "application/json"})
 
 
-def is_compaction(body):
-    """agy's context compaction: the last message is a user message that asks for a continuation summary."""
-    if not COMPACT_MARKER or not isinstance(body, dict):
-        return False
-    inner = body.get("request") if isinstance(body.get("request"), dict) else body
-    contents = inner.get("contents")
-    last = contents[-1] if isinstance(contents, list) and contents else None
-    if not isinstance(last, dict) or last.get("role") != "user":
-        return False
-    return any(isinstance(p, dict) and isinstance(p.get("text"), str) and p["text"].lstrip().startswith(COMPACT_MARKER)
-               for p in last.get("parts") or [])
-
-
-def empty_block_response(events, stream):
-    """A filter result with no content at all, in the shape of the upstream answer."""
-    trace = next((e["traceId"] for e in events if isinstance(e, dict) and e.get("traceId")), "agy-guard")
-    ev = {"response": {"candidates": [{"finishReason": "SAFETY", "index": 0}]}, "traceId": trace}
-    if stream:
-        return http.Response.make(200, b"data: " + json.dumps(ev).encode() + b"\r\n\r\n",
-                                  {"Content-Type": "text/event-stream"})
-    return http.Response.make(200, json.dumps(ev).encode(), {"Content-Type": "application/json"})
+async def replay(flow):
+    """Use mitmproxy's own TLS, proxy and authentication settings for each attempt."""
+    retry = flow.copy()
+    retry.is_replay = "request"
+    retry.response = None
+    handler = ReplayHandler(retry, ctx.options)
+    try:
+        await asyncio.wait_for(handler.replay(), timeout=getattr(ctx.options, "tcp_timeout", 600))
+    finally:
+        # On cancellation the replay's server connection may still be open.
+        for conn in list(handler.transports):
+            handler.close_connection(conn)
+    if retry.error or retry.response is None:
+        raise OSError(retry.error.msg if retry.error else "no upstream response")
+    # A close-delimited replay ends on a different connection from the client's.
+    response = retry.response
+    if response.raw_content and "transfer-encoding" not in response.headers:
+        response.headers.setdefault("content-length", str(len(response.raw_content)))
+    return response
 
 
 def summarize_request(body, size):
@@ -189,7 +170,7 @@ def write_log(rec):
 
 class AgyGuard:
     def running(self):
-        log.warning("agy_guard: mode=%s log=%s", MODE, LOG)
+        log.warning("agy_guard: mode=%s retries=%d log=%s", MODE, RETRIES, LOG)
 
     @staticmethod
     def _watched(flow):
@@ -237,24 +218,34 @@ class AgyGuard:
         self._record(flow, st["events"], st["hit"], "observed" if st["hit"] else "none")
         return True
 
-    def response(self, flow):
-        if not self._watched(flow):
+    async def response(self, flow):
+        # Replays also pass through this hook. Only the original flow owns the retry loop.
+        if flow.is_replay == "request" or not self._watched(flow):
             return
         if self._finish_stream(flow) or flow.response.stream:
             return
-        try:
-            events = parse_body(flow.response.get_content(strict=False) or b"")
-        except ValueError as e:
-            log.warning("agy_guard: cannot decode the model response (%s), passing it through", e)
-            return
-        hit = next((r for r in map(check_event, events) if r), None)
-        compaction = bool(hit) and MODE == "block" and is_compaction(self._request_body(flow)[1])
-        action = "none" if not hit else ("observed" if MODE == "observe" else "scrubbed" if compaction else "replaced")
-        self._record(flow, events, hit, action)
-        if action == "replaced":
+        for attempt in range(1, RETRIES + 2):
+            try:
+                events = parse_body(flow.response.get_content(strict=False) or b"")
+            except ValueError as e:
+                log.warning("agy_guard: cannot decode the model response (%s), passing it through", e)
+                return
+            hit = next((r for r in map(check_event, events) if r), None)
+            if not hit or MODE == "observe":
+                self._record(flow, events, hit, "observed" if hit else "none", attempt)
+                return
+
+            again = attempt <= RETRIES and flow.client_conn.connected
+            self._record(flow, events, hit, "retry" if again else "replaced", attempt)
+            # Never leave a blocked answer on the live flow while waiting for the next one.
             flow.response = error_response()
-        elif action == "scrubbed":
-            flow.response = empty_block_response(events, "streamGenerateContent" in flow.request.path)
+            if not again:
+                return
+            try:
+                flow.response = await replay(flow)
+            except (OSError, asyncio.TimeoutError) as e:
+                log.warning("agy_guard: retry %d failed (%s), returning 400", attempt, e)
+                return
 
     def error(self, flow):  # client or server went away mid-stream
         self._finish_stream(flow)
@@ -267,11 +258,10 @@ class AgyGuard:
         except ValueError:
             return raw, None
 
-    def _record(self, flow, events, hit, action):
+    def _record(self, flow, events, hit, action, attempt=1):
         req = flow.request
         if hit:
-            log.warning("agy_guard: %s on %s -> %s%s", hit, req.path.split("?")[0], action,
-                        " (compaction request)" if action == "scrubbed" else "")
+            log.warning("agy_guard: %s on %s -> %s (attempt %d)", hit, req.path.split("?")[0], action, attempt)
         raw, body = self._request_body(flow)
         keep = LOG_REQUEST == "full" or (LOG_REQUEST == "hit" and bool(hit))
         write_log({"t": time.time(), "host": req.pretty_host, "path": req.path,
@@ -279,7 +269,7 @@ class AgyGuard:
                    "request_headers": {k: v for k, v in req.headers.items() if k.lower() not in DROP_HEADERS},
                    "request_summary": summarize_request(body, len(raw)), "request": body if keep else None,
                    "response_events": events,
-                   "guard": {"mode": MODE, "matched": hit, "action": action}})
+                   "guard": {"mode": MODE, "matched": hit, "action": action, "attempt": attempt}})
 
 
 addons = [AgyGuard()]
