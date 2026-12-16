@@ -26,6 +26,7 @@ import os
 import re
 import threading
 import time
+import zlib
 
 from mitmproxy import ctx, http
 from mitmproxy.addons.clientplayback import ReplayHandler
@@ -64,7 +65,8 @@ _lock = threading.Lock()
 
 def parse_event(raw):
     """One SSE event -> parsed JSON, or None when it carries no data (comments, keep-alives)."""
-    lines = raw.decode("utf-8", "replace").splitlines()
+    # SSE line breaks are CR/LF only. Unicode separators can occur inside JSON strings.
+    lines = re.split(r"\r\n?|\n", raw.decode("utf-8", "replace"))
     data = [l[6:] if l[5:6] == " " else l[5:] for l in lines if l.startswith("data:")]
     if not data:
         return None
@@ -171,6 +173,13 @@ def write_log(rec):
 class AgyGuard:
     def running(self):
         log.warning("agy_guard: mode=%s retries=%d log=%s", MODE, RETRIES, LOG)
+        fd = os.environ.pop("AGY_GUARD_READY_FD", None)
+        if fd is not None:
+            with os.fdopen(int(fd), "w") as ready:
+                for host, port in ctx.master.addons.get("proxyserver").listen_addrs():
+                    if host == "127.0.0.1":
+                        print(port, file=ready)
+                        break
 
     @staticmethod
     def _watched(flow):
@@ -189,33 +198,40 @@ class AgyGuard:
         if MODE != "observe" or not self._watched(flow):
             return
         resp = flow.response
-        if resp.headers.get("content-encoding") or "text/event-stream" not in resp.headers.get("content-type", ""):
+        encoding = resp.headers.get("content-encoding", "").strip().lower()
+        if encoding not in ("", "identity", "gzip") or "text/event-stream" not in resp.headers.get("content-type", "").lower():
             return  # buffered; judged in response()
-        st = {"buf": b"", "events": [], "hit": None, "recorded": False}
-        flow.metadata["agy_guard"] = st
+        # Forward wire bytes immediately. Decode only the copy used for logging.
+        buf = flow.metadata["agy_guard"] = bytearray()
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
 
         def stream(data):
-            # mitmproxy calls this once per upstream chunk, then once with b"" at the end.
-            st["buf"] += data
-            while True:
-                m = EVENT_END.search(st["buf"])
-                if m is None:
-                    break
-                raw, st["buf"] = st["buf"][:m.end()], st["buf"][m.end():]
-                ev = parse_event(raw)
-                if ev is not None:
-                    st["events"].append(ev)
-                    st["hit"] = st["hit"] or check_event(ev)
+            nonlocal decoder
+            if decoder is None:
+                buf.extend(data)
+            else:
+                chunk = data
+                try:
+                    while chunk:
+                        if decoder.eof:
+                            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        buf.extend(decoder.decompress(chunk))
+                        chunk = decoder.unused_data
+                except zlib.error as e:
+                    log.warning("agy_guard: cannot decode gzip stream for logging (%s)", e)
+                    resp.stream = True
             return data
 
         resp.stream = stream
 
     def _finish_stream(self, flow):
-        st = flow.metadata.get("agy_guard")
-        if st is None or st["recorded"]:
+        buf = flow.metadata.pop("agy_guard", None)
+        if buf is None:
             return False
-        st["recorded"] = True
-        self._record(flow, st["events"], st["hit"], "observed" if st["hit"] else "none")
+        # Use the same parser as block mode, including the last event without a blank line.
+        events = parse_body(bytes(buf))
+        hit = next((r for r in map(check_event, events) if r), None)
+        self._record(flow, events, hit, "observed" if hit else "none")
         return True
 
     async def response(self, flow):

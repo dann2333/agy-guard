@@ -11,7 +11,7 @@ agy ──HTTPS_PROXY──▶ agy-guard(mitmdump, 127.0.0.1:随机端口) ─�
 ```
 
 - 只解密 `cloudcode-pa.googleapis.com` 及其 `daily-` / `autopush-` / `preprod-daily-` 主机（模型接口）。登录、userinfo、遥测等其余主机原样隧道转发。
-- 对模型接口的 `:streamGenerateContent` / `:generateContent`：整段响应缓冲到上游结束，逐个事件按 agy 自己的规则判断。命中 filter 就丢弃这次响应并按配置重试，没命中原样放行。
+- 在 `block` 模式下，守卫先缓冲 `:streamGenerateContent` 和 `:generateContent` 的完整响应，再按 agy 的规则逐个判断事件。命中 filter 就丢弃这次响应并按配置重试，没命中原样放行。
 - mitm CA 存在 `~/.agy-guard/`，只通过 `SSL_CERT_FILE` 交给被包裹的命令信任，不写进系统信任库。
 
 ## 安装
@@ -119,7 +119,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 | 模式 | 参数 | 行为 |
 |---|---|---|
 | block（默认） | `--mode block` | 每次响应缓冲到结束再判断，没有增量输出。命中后透明重试，次数用完仍命中则返回 400。 |
-| observe | `--mode observe` | 流式透传，只记录。守卫不重试，agy 仍可能自行重试。 |
+| observe | `--mode observe` | 普通和 gzip 压缩的 SSE 都按原始字节流式透传，守卫只记录，不重试。agy 仍可能自行重试。 |
 
 没有「流式 + 命中后掐断」模式。试过三种做法，在 agy 1.5.21 上结果一致（上游用 chunked 和不用都测了）：
 
@@ -191,7 +191,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 | 现象 | 处理 |
 |---|---|
 | `mitmdump not found` | 重新跑 `./install.sh`，或自己装 mitmproxy 10 以上 |
-| `the guard did not start` | 输出末尾带了 mitmproxy 的报错；完整的在 `~/.agy-guard/guard.log` |
+| `the guard did not start` | 查看 `~/.agy-guard/guard.log`。如果指定的端口已被占用，守卫会退出，agy 不会启动。 |
 | 登录或请求报 x509 / certificate 错误 | agy 没用上守卫给的 `SSL_CERT_FILE`。确认命令是 `agy-guard -- agy ...`，而不是在别处单独启动的 agy |
 | agy 连不上网 | 先不用守卫，直接 `agy` 能否联网；再确认上游代理变量是 http/https，且守卫启动行里的 `upstream=` 是对的 |
 | 日志里没有记录 | 确认没设 `AGY_GUARD_LOG=off`；`AGY_GUARD_TRACE=1` 看有没有解密到 `cloudcode-pa` |
@@ -211,6 +211,7 @@ python3 -m unittest discover -s tests -v
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block      # 默认模式，验证重试成功、持续拦截和压缩请求
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block 1    # 上游响应带 gzip
 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh observe    # 验证流式保留、不替换
+AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh observe 1  # 验证 gzip 流式透传
 UP_CHUNKED=1 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block   # 上游用 chunked 分帧（更接近真实服务端）
 ```
 

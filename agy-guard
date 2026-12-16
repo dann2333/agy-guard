@@ -23,12 +23,11 @@ CA with its private key - keep that directory private.
 import argparse
 import ctypes
 import os
+import select
 import shutil
 import signal
-import socket
 import subprocess
 import sys
-import time
 from urllib.parse import unquote, urlsplit
 
 ALLOW = r"^(daily-|autopush-|preprod-daily-)?cloudcode-pa(\.sandbox)?\.googleapis\.com:443$"
@@ -71,23 +70,21 @@ def split_upstream(url):
     return f"{u.scheme}://{host}", auth
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-def wait_listen(port, proc, secs=25):
-    end = time.time() + secs
-    while time.time() < end:
-        if proc.poll() is not None:
-            return False
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
-            return True
-        except OSError:
-            time.sleep(0.2)
-    return False
+def start_guard(mcmd, menv, proc_log):
+    # Only this mitmdump can report readiness, even if another process owns --port.
+    reader, writer = os.pipe()
+    menv["AGY_GUARD_READY_FD"] = str(writer)
+    with os.fdopen(reader, "rb") as ready:
+        with os.fdopen(writer, "wb"), open(proc_log, "ab") as logf:
+            guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
+                                     pass_fds=(writer,), preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
+        if select.select([ready], [], [], 25)[0]:
+            port = ready.readline()
+            if port and guard.poll() is None:
+                return guard, int(port)
+        guard.kill()
+        guard.wait()
+        die_with_log(proc_log, "the guard did not start")
 
 
 def die_with_log(proc_log, msg):
@@ -139,11 +136,10 @@ def main():
 
     gdir = os.path.abspath(os.path.expanduser(args.dir))
     os.makedirs(gdir, mode=0o700, exist_ok=True)
-    port = args.port or free_port()
     addon = os.path.join(os.path.dirname(os.path.realpath(__file__)), "agy_guard.py")
     proc_log = os.path.join(gdir, "guard.log")
 
-    mcmd = [mitmdump, "--listen-host", "127.0.0.1", "-p", str(port), "-s", addon,
+    mcmd = [mitmdump, "--listen-host", "127.0.0.1", "-p", str(args.port), "-s", addon,
             "--set", f"confdir={gdir}", "--set", "connection_strategy=lazy", "--set", "upstream_cert=false",
             "--allow-hosts", ALLOW, "--set", f"ssl_verify_upstream_trusted_ca={base}",
             "--set", "termlog_verbosity=warn", "--set", "flow_detail=0"]
@@ -155,18 +151,10 @@ def main():
     # block-buffers (8 KB), so guard.log would only fill up on exit. Unbuffered => one line per event.
     menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode,
                 AGY_GUARD_RETRIES=str(args.retries), PYTHONUNBUFFERED="1")
-    with open(proc_log, "ab") as logf:
-        guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
-                                 preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
+    guard, port = start_guard(mcmd, menv, proc_log)
     bundle = os.path.join(gdir, f"ca-bundle-{port}.pem")
     try:
-        if not wait_listen(port, guard):
-            die_with_log(proc_log, "the guard did not start")
         ca = os.path.join(gdir, "mitmproxy-ca-cert.pem")
-        for _ in range(50):
-            if os.path.isfile(ca):
-                break
-            time.sleep(0.1)
         with open(base, "rb") as f1, open(ca, "rb") as f2:
             data = f1.read() + b"\n" + f2.read()
         with open(bundle + ".tmp", "wb") as f:

@@ -1,11 +1,13 @@
 """Offline tests: detection rules, SSE parsing, the response hook on mitmproxy test flows, launcher helpers.
 Run from the repo root:  python3 -m unittest discover -s tests -v   (needs mitmproxy importable)"""
 import asyncio
+import gzip
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -80,12 +82,59 @@ class Parsing(unittest.TestCase):
         body = b'data: {"a":1}\r\n\r\n: keepalive\r\n\r\ndata: {"b":2}\n\n'
         self.assertEqual(g.parse_body(body), [{"a": 1}, {"b": 2}])
 
+    def test_unicode_separators_in_json_are_not_sse_line_breaks(self):
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            event = W({"candidates": [{"content": {"parts": [{"text": "a" + separator + "b"}]},
+                                       "finishReason": "SAFETY"}]})
+            raw = b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n"
+            self.assertEqual(g.parse_body(raw), [event])
+            self.assertEqual(run_response(make_flow(raw)).status_code, 400)
+
     def test_json_body_and_array(self):
         self.assertEqual(g.parse_body(b'{"x":1}'), [{"x": 1}])
         self.assertEqual(g.parse_body(b'[{"x":1},{"y":2}]'), [{"x": 1}, {"y": 2}])
 
     def test_unparsable_data_is_kept_not_fatal(self):
         self.assertIn("_unparsed", g.parse_body(b"data: not json\r\n\r\n")[0])
+
+
+class ObserveStream(unittest.IsolatedAsyncioTestCase):
+    first = sse({"candidates": [{"content": {"parts": [{"text": "hello"}]}}]})
+    last = sse({"promptFeedback": {"blockReason": "SAFETY"}}, sep=b"\n")
+
+    async def observe(self, wire, encoding="", interrupted=False):
+        flow = make_flow(b"")
+        if encoding:
+            flow.response.headers["Content-Encoding"] = encoding
+        guard = g.AgyGuard()
+        saved = []
+        with patch.object(g, "MODE", "observe"), patch.object(g, "write_log", saved.append):
+            guard.responseheaders(flow)
+            # Split inside gzip headers, CRLF boundaries and event payloads.
+            for i in range(len(wire)):
+                chunk = wire[i:i + 1]
+                self.assertEqual(flow.response.stream(chunk), chunk)
+            if interrupted:
+                guard.error(flow)
+            else:
+                self.assertEqual(flow.response.stream(b""), b"")
+                await guard.response(flow)
+            guard.error(flow)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0]["response_events"], g.parse_body(self.first + self.last))
+        self.assertEqual(saved[0]["guard"]["action"], "observed")
+
+    async def test_last_event_without_blank_line(self):
+        await self.observe(self.first + self.last)
+
+    async def test_gzip_stream_is_forwarded_unchanged(self):
+        await self.observe(gzip.compress(self.first + self.last), "gzip")
+
+    async def test_concatenated_gzip_members(self):
+        await self.observe(gzip.compress(self.first) + gzip.compress(self.last), "gzip")
+
+    async def test_interrupted_stream_keeps_received_events(self):
+        await self.observe(self.first + self.last, interrupted=True)
 
 
 class ResponseHook(unittest.TestCase):
@@ -299,8 +348,22 @@ class Launcher(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("mitmdump"), "mitmdump not installed")
-class GuardLogIsLive(unittest.TestCase):
-    """guard.log must be written while the guard runs, not when it exits (ACP agents run for hours)."""
+class GuardStartup(unittest.TestCase):
+    def test_occupied_port_with_existing_ca_never_starts_child(self):
+        with tempfile.TemporaryDirectory() as d, socket.socket() as listener:
+            env = {"PATH": os.environ["PATH"], "HOME": d, "AGY_GUARD_DIR": d}
+            cmd = [os.path.join(ROOT, "agy-guard")]
+            subprocess.run(cmd + ["--", sys.executable, "-c", "pass"], env=env, check=True,
+                           capture_output=True, timeout=30)
+            self.assertTrue(os.path.isfile(os.path.join(d, "mitmproxy-ca-cert.pem")))
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = str(listener.getsockname()[1])
+            result = subprocess.run(cmd + ["--port", port, "--", sys.executable, "-c", "print('started')"],
+                                    env=env, capture_output=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"the guard did not start", result.stderr)
+            self.assertNotIn(b"started", result.stdout)
 
     def test_startup_line_visible_while_running(self):
         with tempfile.TemporaryDirectory() as d:
