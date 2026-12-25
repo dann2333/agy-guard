@@ -176,6 +176,12 @@ def make_windows_job():
             ]
 
         k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         job = k32.CreateJobObjectW(None, None)
         if not job:
             return None
@@ -192,7 +198,10 @@ def make_windows_job():
 def assign_windows_job(job, proc):
     if os.name == "nt" and job and getattr(proc, "_handle", None):
         try:
-            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle))
+            k32 = ctypes.windll.kernel32
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject(job, int(proc._handle))
         except Exception:
             pass
 
@@ -200,7 +209,10 @@ def assign_windows_job(job, proc):
 def close_windows_job(job):
     if os.name == "nt" and job:
         try:
-            ctypes.windll.kernel32.CloseHandle(job)
+            k32 = ctypes.windll.kernel32
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.CloseHandle(job)
         except Exception:
             pass
 
