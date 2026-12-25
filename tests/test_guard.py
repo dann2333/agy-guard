@@ -346,6 +346,83 @@ class Launcher(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.m.check_upstream("HTTPS_PROXY", "socks5://127.0.0.1:1080")
 
+    def test_find_ca_bundle_prefers_env_then_system_then_certifi(self):
+        with tempfile.NamedTemporaryFile() as env_ca, tempfile.NamedTemporaryFile() as sys_ca,                 tempfile.NamedTemporaryFile() as certifi_ca:
+            fake_certifi = type("certifi", (), {"where": staticmethod(lambda: certifi_ca.name)})
+            with patch.object(self.m, "SYSTEM_BUNDLES", [sys_ca.name]),                     patch.dict(sys.modules, {"certifi": fake_certifi}):
+                self.assertEqual(self.m.find_ca_bundle({"SSL_CERT_FILE": env_ca.name}), env_ca.name)
+                self.assertEqual(self.m.find_ca_bundle({}), sys_ca.name)
+            with patch.object(self.m, "SYSTEM_BUNDLES", ["/nonexistent/ca.pem"]),                     patch.dict(sys.modules, {"certifi": fake_certifi}):
+                self.assertEqual(self.m.find_ca_bundle({}), certifi_ca.name)
+            with patch.object(self.m, "SYSTEM_BUNDLES", ["/nonexistent/ca.pem"]),                     patch.dict(sys.modules, {"certifi": None}):
+                self.assertIsNone(self.m.find_ca_bundle({}))
+
+    def test_resolve_command(self):
+        with patch.object(self.m.shutil, "which", return_value="/bin/resolved-agy"):
+            self.assertEqual(self.m.resolve_command(["agy", "acp"]), ["/bin/resolved-agy", "acp"])
+        with patch.object(self.m.shutil, "which", return_value=None):
+            self.assertEqual(self.m.resolve_command(["missing-bin", "--flag"]), ["missing-bin", "--flag"])
+
+    def test_install_signal_handlers_without_sighup(self):
+        fake_child = type("Child", (), {"terminated": False, "sent": [],
+                                        "terminate": lambda self: setattr(self, "terminated", True),
+                                        "send_signal": lambda self, sig: self.sent.append(sig)})()
+        registered = {}
+
+        class FakeSignal:
+            SIGTERM = 15
+            SIGINT = 2
+            SIG_IGN = 1
+
+            @staticmethod
+            def signal(sig, handler):
+                registered[sig] = handler
+
+        with patch.object(self.m, "signal", FakeSignal), patch.object(self.m.os, "name", "nt"),                 patch.object(self.m.sys, "stdin") as stdin:
+            stdin.isatty.return_value = True
+            self.m.install_signal_handlers(fake_child)
+            self.assertEqual(set(registered), {FakeSignal.SIGTERM, FakeSignal.SIGINT})
+            self.assertEqual(registered[FakeSignal.SIGINT], FakeSignal.SIG_IGN)
+            registered[FakeSignal.SIGTERM](FakeSignal.SIGTERM, None)
+        self.assertTrue(fake_child.terminated)
+
+    def test_start_guard_loopback_ready_rejects_bad_token_and_accepts_valid(self):
+        with tempfile.TemporaryDirectory() as d:
+            log_path = os.path.join(d, "guard.log")
+            helper = (
+                "import os, socket, time\n"
+                "p = int(os.environ['AGY_GUARD_READY_PORT'])\n"
+                "t = os.environ['AGY_GUARD_READY_TOKEN']\n"
+                "with socket.create_connection(('127.0.0.1', p), 2) as s:\n"
+                "    s.sendall(b'wrongtoken 12345\\n')\n"
+                "with socket.create_connection(('127.0.0.1', p), 2) as s:\n"
+                "    s.sendall(f'{t} 43210\\n'.encode())\n"
+                "time.sleep(5)\n"
+            )
+            proc, port = self.m.start_guard([sys.executable, "-c", helper], dict(os.environ), log_path)
+            try:
+                self.assertEqual(port, 43210)
+            finally:
+                proc.kill()
+                proc.wait(5)
+
+    def test_addon_reports_ready_over_loopback(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            srv.settimeout(2)
+            ready_port = srv.getsockname()[1]
+            token = "abc123token"
+            proxy = type("Proxy", (), {"listen_addrs": staticmethod(lambda: [("127.0.0.1", 55123)])})()
+            master = type("Master", (), {"addons": {"proxyserver": proxy}})()
+            with patch.dict(os.environ, {"AGY_GUARD_READY_PORT": str(ready_port),
+                                         "AGY_GUARD_READY_TOKEN": token}),                     patch.object(g.ctx, "master", master, create=True):
+                g.AgyGuard().running()
+            conn, _ = srv.accept()
+            with conn:
+                data = conn.recv(128).decode("ascii").strip()
+            self.assertEqual(data, f"{token} 55123")
+
 
 @unittest.skipUnless(shutil.which("mitmdump"), "mitmdump not installed")
 class GuardStartup(unittest.TestCase):

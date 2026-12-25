@@ -16,7 +16,7 @@ agy ──HTTPS_PROXY──▶ agy-guard(mitmdump, 127.0.0.1:随机端口) ─�
 
 ## 安装
 
-前置：Python 3.8+，agy 在 `PATH` 里。
+前置：Python 3.12+（使用 PyPI 安装 `mitmproxy 12.x`，如 12.3.1 时需要；更早版本支持 Python 3.8+），agy 在 `PATH` 里。
 
 ```sh
 git clone <本仓库地址> agy-guard && cd agy-guard
@@ -224,7 +224,12 @@ UP_CHUNKED=1 AGY_BIN=$(command -v agy) tests/e2e/run_e2e.sh block   # 上游用 
 - goal 下命中拦截，agy 的 stop hook 会重发最多 10 次，每次都往历史里加一条继续消息。
 - 被拦截的那一轮，用户自己的提示词仍在 agy 的会话历史里。如果触发拦截的就是这条提示词（promptFeedback 类），后续轮次可能再次被拦，需要回退到该轮之前。
 - 交互式 TUI（`agy-guard -- agy`）没在真实终端里测过，ACP 模式测过。
-- 只在 Linux 测过；macOS、Windows 未测。
+- 只在 Linux 实测过；macOS、Windows 未在物理机上实测。
+- **Windows 注意事项**：
+  - `install.sh` 仅适用于 POSIX；Windows 请先 `pip install mitmproxy`，再直接运行 `python agy-guard -- agy`。
+  - 未设置 `SSL_CERT_FILE` 且无 POSIX 系统 CA 包时，启动器会回退使用 `certifi.where()`。
+  - Go 1.27+ 构建的 `agy.exe` 默认遵循 `SSL_CERT_FILE`；更早 Go 版本在 Windows 上只信任系统证书库，需要手动执行 `certutil -user -addstore Root %USERPROFILE%\.agy-guard\mitmproxy-ca-cert.pem`。
+  - Windows 无 Linux `prctl(PR_SET_PDEATHSIG)` 机制，强杀启动器时子进程可能不会随父进程自动退出。
 - 订阅账号经过自建 TLS 中间人，涉及 Antigravity Additional Terms §6 的条款，风险自负。
 
 ## 文件
