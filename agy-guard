@@ -92,6 +92,119 @@ def resolve_command(cmd):
     return [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
 
 
+def parse_int_env(env, name, default):
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        die(f"{name} must be an integer, got {raw!r}")
+
+
+def merge_no_proxy(existing):
+    items = []
+    for h in (existing or "").split(","):
+        h = h.strip()
+        if h and h not in items:
+            items.append(h)
+    for h in ("127.0.0.1", "localhost", "::1"):
+        if h not in items:
+            items.append(h)
+    return ",".join(items)
+
+
+def apply_proxy_env(env, url):
+    no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
+    if os.name == "nt":
+        for k in ("https_proxy", "http_proxy", "all_proxy", "no_proxy"):
+            env.pop(k, None)
+        for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"):
+            env[k] = url
+        env["NO_PROXY"] = no_proxy
+    else:
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            env[k] = url
+        env["NO_PROXY"] = env["no_proxy"] = no_proxy
+    env.pop("AGY_GUARD_UPSTREAM", None)  # may carry the proxy login
+    return env
+
+
+def build_mitm_env(base_env, gdir, mode, retries):
+    # mitmdump's log handler does print() without flush; with stdout redirected to a file Python
+    # block-buffers (8 KB), so guard.log would only fill up on exit. Unbuffered => one line per event.
+    menv = dict(base_env, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=mode,
+                AGY_GUARD_RETRIES=str(retries), PYTHONUNBUFFERED="1")
+    menv.pop("AGY_GUARD_UPSTREAM", None)
+    return menv
+
+
+def make_windows_job():
+    """Create a Windows Job Object that kills assigned process trees when closed, or None."""
+    if os.name != "nt":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [(n, ctypes.c_uint64) for n in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimitInfo),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = ExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def assign_windows_job(job, proc):
+    if os.name == "nt" and job and getattr(proc, "_handle", None):
+        try:
+            ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle))
+        except Exception:
+            pass
+
+
+def close_windows_job(job):
+    if os.name == "nt" and job:
+        try:
+            ctypes.windll.kernel32.CloseHandle(job)
+        except Exception:
+            pass
+
+
 def install_signal_handlers(child):
     def forward(sig, _frame):
         try:
@@ -106,7 +219,11 @@ def install_signal_handlers(child):
         s = getattr(signal, name, None)
         if s is not None:
             signal.signal(s, forward)
-    signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else forward)
+    if os.name == "nt":
+        if not sys.stdin.isatty():
+            signal.signal(signal.SIGINT, forward)
+    else:
+        signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else forward)
 
 
 def start_guard(mcmd, menv, proc_log):
@@ -114,34 +231,42 @@ def start_guard(mcmd, menv, proc_log):
     token = secrets.token_hex(16)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
+        srv.listen(4)
         menv["AGY_GUARD_READY_PORT"] = str(srv.getsockname()[1])
         menv["AGY_GUARD_READY_TOKEN"] = token
         with open(proc_log, "ab") as logf:
             guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                                      preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
-        deadline = time.monotonic() + 25
-        while time.monotonic() < deadline:
-            if guard.poll() is not None:
-                break
-            srv.settimeout(min(0.25, max(0.01, deadline - time.monotonic())))
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            with conn:
-                conn.settimeout(2)
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                if guard.poll() is not None:
+                    break
+                srv.settimeout(min(0.25, max(0.01, deadline - time.monotonic())))
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
                 line = b""
-                while b"\n" not in line and len(line) < 128:
-                    chunk = conn.recv(128 - len(line))
-                    if not chunk:
-                        break
-                    line += chunk
-            parts = line.decode("ascii", "replace").strip().split()
-            if len(parts) == 2 and hmac.compare_digest(parts[0], token) and parts[1].isdigit():
-                if guard.poll() is None:
-                    return guard, int(parts[1])
-                break
+                with conn:
+                    conn.settimeout(2)
+                    try:
+                        while b"\n" not in line and len(line) < 128:
+                            chunk = conn.recv(128 - len(line))
+                            if not chunk:
+                                break
+                            line += chunk
+                    except OSError:
+                        continue
+                parts = line.decode("ascii", "replace").strip().split()
+                if len(parts) == 2 and hmac.compare_digest(parts[0], token) and parts[1].isdigit():
+                    if guard.poll() is None:
+                        return guard, int(parts[1])
+                    break
+        except BaseException:
+            guard.kill()
+            guard.wait()
+            raise
         guard.kill()
         guard.wait()
         die_with_log(proc_log, "the guard did not start")
@@ -169,9 +294,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=["block", "observe"],
                     default=os.environ.get("AGY_GUARD_MODE", "block"))
-    ap.add_argument("--retries", type=int, default=os.environ.get("AGY_GUARD_RETRIES", "3"),
-                    help="extra attempts on a content filter hit in block mode (default: 3, 0 disables)")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("AGY_GUARD_PORT", "0")),
+    ap.add_argument("--retries", type=int, default=parse_int_env(os.environ, "AGY_GUARD_RETRIES", 5),
+                    help="extra attempts on a content filter hit in block mode (default: 5, 0 disables)")
+    ap.add_argument("--port", type=int, default=parse_int_env(os.environ, "AGY_GUARD_PORT", 0),
                     help="listen port (default: a free one)")
     ap.add_argument("--dir", default=os.environ.get("AGY_GUARD_DIR", os.path.expanduser("~/.agy-guard")))
     ap.add_argument("--upstream", help="upstream proxy URL, e.g. http://127.0.0.1:7890")
@@ -205,12 +330,12 @@ def main():
         mcmd += ["--mode", f"upstream:{upstream}"]
         if upstream_auth:
             mcmd += ["--set", f"upstream_auth={upstream_auth}"]
-    # mitmdump's log handler does print() without flush; with stdout redirected to a file Python
-    # block-buffers (8 KB), so guard.log would only fill up on exit. Unbuffered => one line per event.
-    menv = dict(os.environ, AGY_GUARD_DIR=gdir, AGY_GUARD_MODE=args.mode,
-                AGY_GUARD_RETRIES=str(args.retries), PYTHONUNBUFFERED="1")
+    menv = build_mitm_env(os.environ, gdir, args.mode, args.retries)
     guard, port = start_guard(mcmd, menv, proc_log)
+    job = make_windows_job()
+    assign_windows_job(job, guard)
     bundle = os.path.join(gdir, f"ca-bundle-{port}.pem")
+    child = None
     try:
         ca = os.path.join(gdir, "mitmproxy-ca-cert.pem")
         with open(base, "rb") as f1, open(ca, "rb") as f2:
@@ -220,16 +345,8 @@ def main():
         os.replace(bundle + ".tmp", bundle)
 
         url = f"http://127.0.0.1:{port}"
-        env = dict(os.environ)
-        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
-            env[k] = url
-        env.pop("AGY_GUARD_UPSTREAM", None)  # may carry the proxy login
+        env = apply_proxy_env(dict(os.environ), url)
         env["SSL_CERT_FILE"] = bundle
-        no_proxy = [h for h in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if h]
-        for h in ("127.0.0.1", "localhost"):
-            if h not in no_proxy:
-                no_proxy.append(h)
-        env["NO_PROXY"] = env["no_proxy"] = ",".join(no_proxy)
 
         up = f"{upstream}{' (with login)' if upstream_auth else ''} (from {src})" if upstream else "none (direct)"
         print(f"agy-guard: {url} mode={args.mode} upstream={up} log={os.environ.get('AGY_GUARD_LOG') or os.path.join(gdir, 'flows.jsonl')}",
@@ -238,6 +355,7 @@ def main():
             # same as the guard: if this launcher is SIGKILLed the child must not outlive its proxy
             child = subprocess.Popen(resolve_command(cmd), env=env,
                                      preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
+            assign_windows_job(job, child)
         except OSError as e:
             die(f"cannot run {cmd[0]}: {e}", 127)
 
@@ -245,11 +363,18 @@ def main():
         rc = child.wait()
         return rc if rc >= 0 else 128 - rc
     finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(5)
+            except subprocess.TimeoutExpired:
+                child.kill()
         guard.terminate()
         try:
             guard.wait(5)
         except subprocess.TimeoutExpired:
             guard.kill()
+        close_windows_job(job)
         for p in (bundle, bundle + ".tmp"):
             try:
                 os.remove(p)

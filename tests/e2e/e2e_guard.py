@@ -59,7 +59,7 @@ for name in ["OK"] + (["RETRY"] if MODE == "block" else []) + FILTER + OTHER:
         expect(injected == [] and nxt and not nxt[0]["leaks"], "RETRY: no injection or partial answer in history")
         expect(all(x["authorized"] for x in mine), "RETRY: authorization preserved")
     elif name in FILTER and MODE == "block":
-        expect(len(mine) == 4, f"{name}: one request and three retries, got {len(mine)}")
+        expect(len(mine) == 6, f"{name}: one request and five retries, got {len(mine)}")
         expect(len({x["body_sha256"] for x in mine}) == 1, f"{name}: request body unchanged")
         expect("code 400" in text, f"{name}: ACP shows the 400")
         expect(injected == [] and leaked == [], f"{name}: nothing injected or kept in the next request ({injected} {leaked})")
@@ -86,7 +86,7 @@ expect(all(r["request_summary"]["bytes"] > 0 for r in recs), "request summary pr
 expect("Bearer" not in raw and "fake-local-token" not in raw, "no credentials in flows.jsonl")
 if recs:
     expect(oct(os.stat(path).st_mode & 0o777) == "0o600", "flows.jsonl mode 600")
-expect(actions.get("retry", 0) == (3 * len(FILTER) + 1 if MODE == "block" else 0), "number of transparent retries")
+expect(actions.get("retry", 0) == (5 * len(FILTER) + 1 if MODE == "block" else 0), "number of transparent retries")
 expect(actions.get("replaced", 0) == (len(FILTER) if MODE == "block" else 0), "number of replaced responses")
 trace = f"{GDIR}/trace.log"
 hosts = sorted({l.split()[0] for l in open(trace)}) if os.path.exists(trace) else []

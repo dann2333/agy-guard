@@ -206,8 +206,8 @@ class Retries(unittest.IsolatedAsyncioTestCase):
             with patch.object(g, "replay", return_value=make_flow(self.hit).response) as replay, \
                     patch.object(g, "write_log", saved.append):
                 await g.AgyGuard().response(flow)
-            self.assertEqual(replay.await_count, 3)
-            self.assertEqual([r["guard"]["action"] for r in saved], ["retry"] * 3 + ["replaced"])
+            self.assertEqual(replay.await_count, 5)
+            self.assertEqual([r["guard"]["action"] for r in saved], ["retry"] * 5 + ["replaced"])
             self.assertEqual(flow.response.status_code, 400)
             self.assertNotIn(b"partial", flow.response.content)
 
@@ -381,10 +381,13 @@ class Launcher(unittest.TestCase):
         with patch.object(self.m, "signal", FakeSignal), patch.object(self.m.os, "name", "nt"),                 patch.object(self.m.sys, "stdin") as stdin:
             stdin.isatty.return_value = True
             self.m.install_signal_handlers(fake_child)
-            self.assertEqual(set(registered), {FakeSignal.SIGTERM, FakeSignal.SIGINT})
-            self.assertEqual(registered[FakeSignal.SIGINT], FakeSignal.SIG_IGN)
+            self.assertEqual(set(registered), {FakeSignal.SIGTERM})
             registered[FakeSignal.SIGTERM](FakeSignal.SIGTERM, None)
-        self.assertTrue(fake_child.terminated)
+            self.assertTrue(fake_child.terminated)
+            registered.clear()
+            stdin.isatty.return_value = False
+            self.m.install_signal_handlers(fake_child)
+            self.assertEqual(set(registered), {FakeSignal.SIGTERM, FakeSignal.SIGINT})
 
     def test_start_guard_loopback_ready_rejects_bad_token_and_accepts_valid(self):
         with tempfile.TemporaryDirectory() as d:
@@ -422,6 +425,143 @@ class Launcher(unittest.TestCase):
             with conn:
                 data = conn.recv(128).decode("ascii").strip()
             self.assertEqual(data, f"{token} 55123")
+
+    def test_merge_no_proxy_strips_dedups_and_adds_ipv6(self):
+        self.assertEqual(
+            self.m.merge_no_proxy(" 127.0.0.1 , example.com,  localhost , example.com , "),
+            "127.0.0.1,example.com,localhost,::1",
+        )
+        self.assertEqual(self.m.merge_no_proxy(""), "127.0.0.1,localhost,::1")
+
+    def test_apply_proxy_env_windows_has_uppercase_only_and_strips_upstream(self):
+        env = {"http_proxy": "http://old:1", "no_proxy": " example.com ", "AGY_GUARD_UPSTREAM": "http://u:p@h:9"}
+        with patch.object(self.m.os, "name", "nt"):
+            self.m.apply_proxy_env(env, "http://127.0.0.1:8888")
+        self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:8888")
+        self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:8888")
+        self.assertEqual(env["ALL_PROXY"], "http://127.0.0.1:8888")
+        self.assertEqual(env["NO_PROXY"], "example.com,127.0.0.1,localhost,::1")
+        for k in ("https_proxy", "http_proxy", "all_proxy", "no_proxy", "AGY_GUARD_UPSTREAM"):
+            self.assertNotIn(k, env)
+
+    def test_build_mitm_env_strips_upstream_secret(self):
+        menv = self.m.build_mitm_env({"AGY_GUARD_UPSTREAM": "http://u:p@127.0.0.1:8080", "KEEP": "1"},
+                                     "/tmp/g", "block", 5)
+        self.assertNotIn("AGY_GUARD_UPSTREAM", menv)
+        self.assertEqual(menv["KEEP"], "1")
+        self.assertEqual(menv["AGY_GUARD_RETRIES"], "5")
+        self.assertEqual(menv["PYTHONUNBUFFERED"], "1")
+
+    def test_parse_int_env_empty_and_invalid(self):
+        self.assertEqual(self.m.parse_int_env({}, "AGY_GUARD_PORT", 0), 0)
+        self.assertEqual(self.m.parse_int_env({"AGY_GUARD_PORT": "   "}, "AGY_GUARD_PORT", 7), 7)
+        self.assertEqual(self.m.parse_int_env({"AGY_GUARD_PORT": "8080"}, "AGY_GUARD_PORT", 0), 8080)
+        with self.assertRaises(SystemExit):
+            self.m.parse_int_env({"AGY_GUARD_PORT": "not-an-int"}, "AGY_GUARD_PORT", 0)
+
+    def test_addon_int_env_empty_and_invalid(self):
+        with patch.dict(os.environ, {"AGY_GUARD_RETRIES": ""}):
+            self.assertEqual(g._int_env("AGY_GUARD_RETRIES", 5), 5)
+        with patch.dict(os.environ, {"AGY_GUARD_RETRIES": "abc"}):
+            self.assertEqual(g._int_env("AGY_GUARD_RETRIES", 5), 5)
+        with patch.dict(os.environ, {"AGY_GUARD_RETRIES": "2"}):
+            self.assertEqual(g._int_env("AGY_GUARD_RETRIES", 5), 2)
+
+    def test_start_guard_survives_reset_connection_and_cleans_up_on_interrupt(self):
+        with tempfile.TemporaryDirectory() as d:
+            log_path = os.path.join(d, "guard.log")
+            helper = (
+                "import os, socket, struct, time\n"
+                "p = int(os.environ['AGY_GUARD_READY_PORT'])\n"
+                "t = os.environ['AGY_GUARD_READY_TOKEN']\n"
+                "s = socket.create_connection(('127.0.0.1', p), 2)\n"
+                "s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))\n"
+                "s.close()\n"
+                "with socket.create_connection(('127.0.0.1', p), 2) as s2:\n"
+                "    s2.sendall(f'{t} 54321\\n'.encode())\n"
+                "time.sleep(5)\n"
+            )
+            proc, port = self.m.start_guard([sys.executable, "-c", helper], dict(os.environ), log_path)
+            try:
+                self.assertEqual(port, 54321)
+            finally:
+                proc.kill()
+                proc.wait(5)
+
+            killed = []
+
+            class FakeProc:
+                def poll(self):
+                    return None
+
+                def kill(self):
+                    killed.append("kill")
+
+                def wait(self):
+                    killed.append("wait")
+
+            class FakeSrv:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def bind(self, addr):
+                    pass
+
+                def listen(self, backlog):
+                    self.backlog = backlog
+
+                def getsockname(self):
+                    return ("127.0.0.1", 12345)
+
+                def settimeout(self, t):
+                    pass
+
+                def accept(self):
+                    raise KeyboardInterrupt
+
+            with patch.object(self.m.socket, "socket", return_value=FakeSrv()),                     patch.object(self.m.subprocess, "Popen", return_value=FakeProc()):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.m.start_guard(["mitmdump"], dict(os.environ), log_path)
+            self.assertEqual(killed, ["kill", "wait"])
+
+    def test_trace_log_writes_utf8_on_non_ascii_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            flow = make_flow(b"{}")
+            flow.request.path = "/v1internal:streamGenerateContent?q=中文测试"
+            with patch.object(g, "TRACE", True), patch.object(g, "DIR", d):
+                g.AgyGuard().request(flow)
+            content = open(os.path.join(d, "trace.log"), encoding="utf-8").read()
+            self.assertIn("中文测试", content)
+
+    def test_observe_gzip_decode_error_is_recorded(self):
+        flow = make_flow(b"")
+        flow.response.headers["Content-Encoding"] = "gzip"
+        guard = g.AgyGuard()
+        saved = []
+        with patch.object(g, "MODE", "observe"), patch.object(g, "write_log", saved.append):
+            guard.responseheaders(flow)
+            flow.response.stream(b"\x1f\x8b\x08not-valid-gzip")
+            guard.error(flow)
+        self.assertEqual(len(saved), 1)
+        self.assertIn("decode_error", saved[0]["guard"])
+        self.assertTrue(saved[0]["guard"]["decode_error"])
+
+    def test_retry_decode_error_records_and_returns_400(self):
+        hit = sse({"candidates": [{"finishReason": "SAFETY"}]})
+        flow = make_flow(hit)
+        bad_resp = http.Response.make(200, b"ok", {"Content-Type": "text/event-stream",
+                                                    "Content-Encoding": "gzip"})
+        bad_resp.raw_content = b"not-gzip"
+        saved = []
+        with patch.object(bad_resp, "get_content", side_effect=ValueError("bad encoding")), \
+                patch.object(g, "replay", return_value=bad_resp), patch.object(g, "write_log", saved.append):
+            asyncio.run(g.AgyGuard().response(flow))
+        self.assertEqual(flow.response.status_code, 400)
+        self.assertEqual([r["guard"]["action"] for r in saved], ["retry", "decode_error"])
+        self.assertIn("decode_error", saved[1]["guard"])
 
 
 @unittest.skipUnless(shutil.which("mitmdump"), "mitmdump not installed")
