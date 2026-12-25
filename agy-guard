@@ -198,6 +198,7 @@ def make_windows_job():
 def assign_windows_job(job, proc):
     if os.name == "nt" and job and getattr(proc, "_handle", None):
         try:
+            from ctypes import wintypes
             k32 = ctypes.windll.kernel32
             k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
             k32.AssignProcessToJobObject.restype = wintypes.BOOL
@@ -209,6 +210,7 @@ def assign_windows_job(job, proc):
 def close_windows_job(job):
     if os.name == "nt" and job:
         try:
+            from ctypes import wintypes
             k32 = ctypes.windll.kernel32
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
             k32.CloseHandle.restype = wintypes.BOOL
