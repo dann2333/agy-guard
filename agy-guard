@@ -13,7 +13,7 @@ The command itself is started with HTTPS_PROXY pointing at the guard.
 
 Only the model endpoints (cloudcode-pa.googleapis.com and its daily/autopush hosts) are decrypted;
 every other host is tunnelled untouched. The CA that signs the guard's certificates is trusted only by
-the command started here (via SSL_CERT_FILE); nothing is installed system-wide. Linux/macOS, Python 3.8+.
+the command started here (via SSL_CERT_FILE); nothing is installed system-wide. Linux/macOS/Windows (Python 3.12+ for mitmproxy 12.x).
 Needs mitmproxy 10 or newer (pipx install mitmproxy).
 
 Files in the guard dir (default ~/.agy-guard, override with AGY_GUARD_DIR): flows.jsonl (raw request and
@@ -22,12 +22,15 @@ CA with its private key - keep that directory private.
 """
 import argparse
 import ctypes
+import hmac
 import os
-import select
+import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import time
 from urllib.parse import unquote, urlsplit
 
 ALLOW = r"^(daily-|autopush-|preprod-daily-)?cloudcode-pa(\.sandbox)?\.googleapis\.com:443$"
@@ -70,18 +73,75 @@ def split_upstream(url):
     return f"{u.scheme}://{host}", auth
 
 
+def find_ca_bundle(env):
+    base = env.get("SSL_CERT_FILE")
+    if base and os.path.isfile(base):
+        return base
+    base = next((p for p in SYSTEM_BUNDLES if os.path.isfile(p)), None)
+    if base:
+        return base
+    try:
+        import certifi
+    except ImportError:
+        return None
+    path = certifi.where()
+    return path if path and os.path.isfile(path) else None
+
+
+def resolve_command(cmd):
+    return [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+
+
+def install_signal_handlers(child):
+    def forward(sig, _frame):
+        try:
+            if os.name == "nt":
+                child.terminate()
+            else:
+                child.send_signal(sig)
+        except (OSError, ValueError):
+            pass
+
+    for name in ("SIGTERM", "SIGHUP"):
+        s = getattr(signal, name, None)
+        if s is not None:
+            signal.signal(s, forward)
+    signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else forward)
+
+
 def start_guard(mcmd, menv, proc_log):
-    # Only this mitmdump can report readiness, even if another process owns --port.
-    reader, writer = os.pipe()
-    menv["AGY_GUARD_READY_FD"] = str(writer)
-    with os.fdopen(reader, "rb") as ready:
-        with os.fdopen(writer, "wb"), open(proc_log, "ab") as logf:
+    # Only this mitmdump (with the nonce) can report readiness, even if another process owns --port.
+    token = secrets.token_hex(16)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        menv["AGY_GUARD_READY_PORT"] = str(srv.getsockname()[1])
+        menv["AGY_GUARD_READY_TOKEN"] = token
+        with open(proc_log, "ab") as logf:
             guard = subprocess.Popen(mcmd, env=menv, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
-                                     pass_fds=(writer,), preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
-        if select.select([ready], [], [], 25)[0]:
-            port = ready.readline()
-            if port and guard.poll() is None:
-                return guard, int(port)
+                                     preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if guard.poll() is not None:
+                break
+            srv.settimeout(min(0.25, max(0.01, deadline - time.monotonic())))
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            with conn:
+                conn.settimeout(2)
+                line = b""
+                while b"\n" not in line and len(line) < 128:
+                    chunk = conn.recv(128 - len(line))
+                    if not chunk:
+                        break
+                    line += chunk
+            parts = line.decode("ascii", "replace").strip().split()
+            if len(parts) == 2 and hmac.compare_digest(parts[0], token) and parts[1].isdigit():
+                if guard.poll() is None:
+                    return guard, int(parts[1])
+                break
         guard.kill()
         guard.wait()
         die_with_log(proc_log, "the guard did not start")
@@ -128,9 +188,7 @@ def main():
     if upstream:
         upstream, upstream_auth = split_upstream(check_upstream(src, upstream))
     mitmdump = shutil.which("mitmdump") or die("mitmdump not found; install mitmproxy (pipx install mitmproxy)")
-    base = os.environ.get("SSL_CERT_FILE")
-    if not (base and os.path.isfile(base)):
-        base = next((p for p in SYSTEM_BUNDLES if os.path.isfile(p)), None)
+    base = find_ca_bundle(os.environ)
     if not base:
         die("no CA bundle found; set SSL_CERT_FILE to one, e.g. /etc/ssl/certs/ca-certificates.crt")
 
@@ -178,20 +236,12 @@ def main():
               file=sys.stderr, flush=True)
         try:
             # same as the guard: if this launcher is SIGKILLed the child must not outlive its proxy
-            child = subprocess.Popen(cmd, env=env,
+            child = subprocess.Popen(resolve_command(cmd), env=env,
                                      preexec_fn=pdeathsig if sys.platform.startswith("linux") else None)
         except OSError as e:
             die(f"cannot run {cmd[0]}: {e}", 127)
 
-        def forward(sig, _frame):
-            try:
-                child.send_signal(sig)
-            except OSError:
-                pass
-
-        for s in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(s, forward)
-        signal.signal(signal.SIGINT, signal.SIG_IGN if sys.stdin.isatty() else forward)
+        install_signal_handlers(child)
         rc = child.wait()
         return rc if rc >= 0 else 128 - rc
     finally:

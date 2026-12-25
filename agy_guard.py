@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import zlib
@@ -173,13 +174,17 @@ def write_log(rec):
 class AgyGuard:
     def running(self):
         log.warning("agy_guard: mode=%s retries=%d log=%s", MODE, RETRIES, LOG)
-        fd = os.environ.pop("AGY_GUARD_READY_FD", None)
-        if fd is not None:
-            with os.fdopen(int(fd), "w") as ready:
-                for host, port in ctx.master.addons.get("proxyserver").listen_addrs():
-                    if host == "127.0.0.1":
-                        print(port, file=ready)
-                        break
+        ready_port = os.environ.pop("AGY_GUARD_READY_PORT", None)
+        token = os.environ.pop("AGY_GUARD_READY_TOKEN", None)
+        if ready_port and token:
+            for host, port in ctx.master.addons.get("proxyserver").listen_addrs():
+                if host == "127.0.0.1":
+                    try:
+                        with socket.create_connection(("127.0.0.1", int(ready_port)), timeout=5) as sock:
+                            sock.sendall(f"{token} {port}\n".encode("ascii"))
+                    except OSError as e:
+                        log.warning("agy_guard: cannot report readiness to 127.0.0.1:%s: %s", ready_port, e)
+                    break
 
     @staticmethod
     def _watched(flow):
