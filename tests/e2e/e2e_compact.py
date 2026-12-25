@@ -1,4 +1,4 @@
-"""Compaction uses the same three retries and final HTTP 400 as a normal request.
+"""Compaction uses the same five retries and final HTTP 400 as a normal request.
 Run through run_e2e.sh (block mode)."""
 import json
 import os
@@ -46,7 +46,7 @@ for shape in SHAPES:
     new = [x for x in ups()[before:] if x["agent"]]
     compact = [x for x in new if x["tag"] == "compact"]
     print(f"{shape:11} compaction attempts={len(compact)} main requests={len(new) - len(compact)}", flush=True)
-    expect(len(compact) == 4, f"{shape}: one compaction request and three retries")
+    expect(len(compact) == 6, f"{shape}: one compaction request and five retries")
     expect(len({x["body_sha256"] for x in compact}) == 1, f"{shape}: unchanged request body")
     expect(len(new) == len(compact), f"{shape}: the 400 stops the turn")
     expect(not any(x["leaks"] for x in new), f"{shape}: no blocked text sent back")
@@ -54,6 +54,6 @@ a.close()
 
 recs = [json.loads(l) for l in open(f"{GDIR}/flows.jsonl")]
 actions = [r["guard"]["action"] for r in recs if r["guard"]["matched"]]
-expect(actions == (["retry"] * 3 + ["replaced"]) * len(SHAPES), "one final 400 for each compaction")
+expect(actions == (["retry"] * 5 + ["replaced"]) * len(SHAPES), "one final 400 for each compaction")
 print("RESULT:", "PASS" if not bad else f"FAIL ({len(bad)})")
 sys.exit(1 if bad else 0)

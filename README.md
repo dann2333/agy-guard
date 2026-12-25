@@ -1,6 +1,6 @@
 # agy-guard
 
-给 agy（Antigravity CLI）套一层本地 mitmproxy。模型接口返回 content filter 拦截时，守卫默认用原请求再试 3 次。只把第一份未命中拦截的响应交给 agy。连续 4 次都被拦时返回 HTTP 400，避免 agy 把 `Error: ... blocked by content safety filters` 注入对话。
+给 agy（Antigravity CLI）套一层本地 mitmproxy。模型接口返回 content filter 拦截时，守卫默认用原请求再试 5 次。只把第一份未命中拦截的响应交给 agy。连续 6 次都被拦时返回 HTTP 400，避免 agy 把 `Error: ... blocked by content safety filters` 注入对话。
 
 适用范围：agy 1.5.21，linux amd64，「Log in with Google」订阅登录路径。其他版本和平台没测。
 
@@ -65,7 +65,7 @@ agy-guard -- agy
 ```sh
 agy-guard --retries 1 -- agy       # 首次 + 1 次重试
 agy-guard --retries 0 -- agy       # 首次命中即返回 400
-AGY_GUARD_RETRIES=3 agy-guard -- agy
+AGY_GUARD_RETRIES=5 agy-guard -- agy
 ```
 
 `--retries` 优先于 `AGY_GUARD_RETRIES`，值为非负整数。只有下面列出的过滤标记会触发重试。普通文字拒答、没有过滤标记的 HTTP 错误（如 429）都原样传回。重试期间遇到连接失败或超时，守卫停止重试并返回 400。每次重试都会增加等待时间，也可能消耗额外配额。
@@ -138,7 +138,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 
 **上下文压缩。** 压缩请求和普通请求使用同一套重试规则。按 agy 1.5.21 在假上游的表现，压缩收到 400 时，该轮主请求不会发出，历史也不会缩短。下一轮可能再次触发相同的压缩，持续被拦时会话可能无法继续。
 
-**/goal。** 重试次数按 agy 发给守卫的每个请求分别计算。agy 1.5.21 的 goal hook 在报错后仍可能自动继续最多 10 次，每次都会在历史里追加一条继续消息。如果 11 个普通请求都持续命中，默认配置下最多会发出 44 次上游请求。
+**/goal。** 重试次数按 agy 发给守卫的每个请求分别计算。agy 1.5.21 的 goal hook 在报错后仍可能自动继续最多 10 次，每次都会在历史里追加一条继续消息。如果 11 个普通请求都持续命中，默认配置下最多会发出 66 次上游请求。
 
 ## 判定规则
 
@@ -165,7 +165,7 @@ AGY_GUARD_UPSTREAM=http://127.0.0.1:18080 agy-guard -- agy
 |---|---|---|
 | `AGY_GUARD_UPSTREAM` | 上游代理 URL | 见上面的顺序 |
 | `AGY_GUARD_MODE` | `block` / `observe` | `block` |
-| `AGY_GUARD_RETRIES` | block 模式命中过滤后的额外重试次数，`0` 关闭 | `3` |
+| `AGY_GUARD_RETRIES` | block 模式命中过滤后的额外重试次数，`0` 关闭 | `5` |
 | `AGY_GUARD_DIR` | 守卫目录（CA、日志） | `~/.agy-guard` |
 | `AGY_GUARD_PORT` | 监听端口 | 随机空闲端口 |
 | `AGY_GUARD_LOG` | 流量日志路径，`off` 关闭 | `$AGY_GUARD_DIR/flows.jsonl` |

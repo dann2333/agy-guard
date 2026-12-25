@@ -2,7 +2,7 @@
 
 Watches :streamGenerateContent and :generateContent. AGY_GUARD_MODE:
   block    Buffer each answer. On a content filter hit, replay the original request up to
-           AGY_GUARD_RETRIES times (default 3, 0 disables). Only an unflagged response or
+           AGY_GUARD_RETRIES times (default 5, 0 disables). Only an unflagged response or
            a final HTTP 400 reaches agy. No partial text from a blocked answer gets through.
   observe  Stream the response through untouched and only record it.
 
@@ -46,7 +46,18 @@ if LOG_REQUEST not in ("summary", "hit", "full"):
     log.warning("agy_guard: unknown AGY_GUARD_LOG_REQUEST %r, using hit", LOG_REQUEST)
     LOG_REQUEST = "hit"
 MESSAGE = os.environ.get("AGY_GUARD_MESSAGE", "blocked by content filter")
-RETRIES = max(0, int(os.environ.get("AGY_GUARD_RETRIES", "3")))
+def _int_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        log.warning("agy_guard: invalid %s %r, using %d", name, raw, default)
+        return default
+
+
+RETRIES = max(0, _int_env("AGY_GUARD_RETRIES", 5))
 
 
 def _reasons(name, default):
@@ -194,7 +205,7 @@ class AgyGuard:
         if TRACE:
             try:
                 os.makedirs(DIR, mode=0o700, exist_ok=True)
-                with open(os.path.join(DIR, "trace.log"), "a") as f:
+                with open(os.path.join(DIR, "trace.log"), "a", encoding="utf-8", errors="replace") as f:
                     f.write(f"{flow.request.pretty_host} {flow.request.path[:70]}\n")
             except OSError:
                 pass
@@ -207,7 +218,8 @@ class AgyGuard:
         if encoding not in ("", "identity", "gzip") or "text/event-stream" not in resp.headers.get("content-type", "").lower():
             return  # buffered; judged in response()
         # Forward wire bytes immediately. Decode only the copy used for logging.
-        buf = flow.metadata["agy_guard"] = bytearray()
+        state = flow.metadata["agy_guard"] = {"buf": bytearray(), "decode_error": None}
+        buf = state["buf"]
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
 
         def stream(data):
@@ -224,19 +236,22 @@ class AgyGuard:
                         chunk = decoder.unused_data
                 except zlib.error as e:
                     log.warning("agy_guard: cannot decode gzip stream for logging (%s)", e)
+                    state["decode_error"] = str(e)
                     resp.stream = True
             return data
 
         resp.stream = stream
 
     def _finish_stream(self, flow):
-        buf = flow.metadata.pop("agy_guard", None)
-        if buf is None:
+        state = flow.metadata.pop("agy_guard", None)
+        if state is None:
             return False
+        buf = state["buf"]
+        decode_error = state["decode_error"]
         # Use the same parser as block mode, including the last event without a blank line.
         events = parse_body(bytes(buf))
         hit = next((r for r in map(check_event, events) if r), None)
-        self._record(flow, events, hit, "observed" if hit else "none")
+        self._record(flow, events, hit, "observed" if hit else "none", decode_error=decode_error)
         return True
 
     async def response(self, flow):
@@ -249,7 +264,10 @@ class AgyGuard:
             try:
                 events = parse_body(flow.response.get_content(strict=False) or b"")
             except ValueError as e:
-                log.warning("agy_guard: cannot decode the model response (%s), passing it through", e)
+                log.warning("agy_guard: cannot decode the model response (%s)", e)
+                self._record(flow, [{"_decode_error": str(e)}], None, "decode_error", attempt, decode_error=str(e))
+                if attempt > 1:
+                    flow.response = error_response()
                 return
             hit = next((r for r in map(check_event, events) if r), None)
             if not hit or MODE == "observe":
@@ -279,18 +297,21 @@ class AgyGuard:
         except ValueError:
             return raw, None
 
-    def _record(self, flow, events, hit, action, attempt=1):
+    def _record(self, flow, events, hit, action, attempt=1, decode_error=None):
         req = flow.request
         if hit:
             log.warning("agy_guard: %s on %s -> %s (attempt %d)", hit, req.path.split("?")[0], action, attempt)
         raw, body = self._request_body(flow)
         keep = LOG_REQUEST == "full" or (LOG_REQUEST == "hit" and bool(hit))
+        guard_info = {"mode": MODE, "matched": hit, "action": action, "attempt": attempt}
+        if decode_error:
+            guard_info["decode_error"] = decode_error
         write_log({"t": time.time(), "host": req.pretty_host, "path": req.path,
                    "status": flow.response.status_code if flow.response else None,
                    "request_headers": {k: v for k, v in req.headers.items() if k.lower() not in DROP_HEADERS},
                    "request_summary": summarize_request(body, len(raw)), "request": body if keep else None,
                    "response_events": events,
-                   "guard": {"mode": MODE, "matched": hit, "action": action, "attempt": attempt}})
+                   "guard": guard_info})
 
 
 addons = [AgyGuard()]
