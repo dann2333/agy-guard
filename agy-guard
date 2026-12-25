@@ -141,6 +141,7 @@ def build_mitm_env(base_env, gdir, mode, retries):
 
 def make_windows_job():
     """Create a Windows Job Object that kills assigned process trees when closed, or None."""
+    return None
     if os.name != "nt":
         return None
     try:
